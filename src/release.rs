@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::cmd;
+use crate::{cmd, source};
 
 const NAMESPACE: &str = "fleetd";
 
@@ -113,7 +113,7 @@ impl Signed {
         }
         let release: Release = serde_json::from_str(&self.payload)?;
         ensure!(
-            is_nar_hash(&release.source),
+            source::is_nar_hash(&release.source),
             "unexpected source {:?}",
             release.source
         );
@@ -122,17 +122,6 @@ impl Signed {
             signed: self,
         })
     }
-}
-
-/// Whether `hash` is an SRI sha256 hash, safe in paths and flake references.
-fn is_nar_hash(hash: &str) -> bool {
-    hash.strip_prefix("sha256-").is_some_and(|digest| {
-        digest.len() == 44
-            && digest.ends_with('=')
-            && digest[..43]
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-    })
 }
 
 #[cfg(test)]

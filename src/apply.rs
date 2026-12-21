@@ -1,13 +1,12 @@
 //! The root apply unit: `fleet apply <instance>` in
 //! `fleetd-apply@<instance>.service`, an instance being `<release id>-<attempt>`.
 //!
-//! It trusts nothing the agent wrote but the release's own signature, and
-//! copies what it reads out of the agent's state dir before using it:
+//! It trusts nothing the agent wrote but the release's own signature:
 //!
 //! ```text
 //!  releases/<id>.json ──verify──> signed by an allowed signer, for this host
 //!                                 or group, not older than the last applied?
-//!  sources/<hash>.nar ──copy, hash──> nix build path:…?narHash=<signed hash>
+//!  fixed store path of the hash ──> nix build path:…?narHash=<signed hash>
 //!  activate: test, ping, switch|boot, or roll back
 //!  outcome.json <── verdict, read by the agent
 //! ```
@@ -29,12 +28,9 @@ use crate::{nixos, source};
 /// Bound of a release file.
 const MAX_RELEASE: u64 = 1 << 20;
 
-/// Bound of a source NAR.
-const MAX_SOURCE: u64 = 1 << 30;
-
 /// Applies the release of `instance` and records the outcome.
 pub async fn run(cfg: &Config, instance: &str) -> anyhow::Result<()> {
-    // Instances share the source dir and the GC root.
+    // Instances share the `result` GC root and applied.json.
     let lock = File::create(cfg.apply_dir.join("lock"))?;
     lock.lock()?;
 
@@ -93,27 +89,10 @@ async fn apply(cfg: &Config, id: &str) -> Result<(), (Verdict, anyhow::Error)> {
         return Err(failed(anyhow!("{} unreachable", cfg.connectivity_check)));
     }
 
-    let nar = cfg.apply_dir.join("source.nar");
-    let mut copy = File::create(&nar).map_err(|e| failed(e.into()))?;
-    open_bounded(&store.source(&release.source), MAX_SOURCE)
-        .and_then(|mut file| Ok(std::io::copy(&mut file, &mut copy)?))
-        .map_err(failed)?;
-    let hash = source::hash(&nar).await.map_err(failed)?;
-    if hash != release.source {
-        return Err(rejected(anyhow!(
-            "source is {hash}, not {}",
-            release.source
-        )));
-    }
-    let dir = cfg.apply_dir.join("source");
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| failed(e.into()))?;
-    }
-    source::restore(&nar, &dir).await.map_err(failed)?;
-    let flake = source::flake_ref(&dir, &release.source);
+    // Computed, not read from the agent: Nix checks the content when building.
+    let path = source::store_path(&release.source).await.map_err(failed)?;
+    let flake = source::flake_ref(&path, &release.source);
     let built = nixos::build(&flake, &cfg.host, Some(&cfg.apply_dir.join("result"))).await;
-    std::fs::remove_dir_all(&dir).map_err(|e| failed(e.into()))?;
-    std::fs::remove_file(&nar).map_err(|e| failed(e.into()))?;
     nixos::activate(cfg, &built.map_err(failed)?).await?;
 
     applied.record(&release);

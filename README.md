@@ -26,17 +26,21 @@ $ fleet id                     # endpoint id of this host's agent
   (publish time), and the flake source by its narHash. It is signed with
   `ssh-keygen -Y sign -n fleetd`, or a drop-in set in `$FLEET_SIGN_PROGRAM`
   such as 1Password's `op-ssh-sign`.
-- The source is the flake as Nix copies it to the store, carried as a NAR. The
-  CLI never writes to the repo: `deploy` and `pin` build this host's system
-  with `--no-link --no-update-lock-file` as a check, then sign.
+- The source is the flake as Nix copies it to the store. It is
+  content-addressed, so the unprivileged agents add it to their store, keep it
+  with a GC root, and send it to each other as a NAR: every host builds the
+  same store path. The CLI never writes to the repo: `deploy` and `pin` build
+  this host's system with `--no-link --no-update-lock-file` as a check, then
+  sign.
 - Each host follows one group (`default` unless set) and runs its newest
   release, or its pin. Every agent keeps the newest release of every group, so
   a host coming back online catches up from any peer.
 - The agent is unprivileged. To apply a release it starts
   `fleetd-apply@<id>-<attempt>`, the only unit polkit lets it start. That
-  root unit checks the signature and the target, builds the source with its
-  narHash, activates with `test`, keeps it only if `connectivityCheck` still
-  answers, then applies `switch` or `boot`.
+  root unit checks the signature, the target and that no newer release was
+  applied, builds the source's store path with its signed narHash, activates
+  with `test`, keeps it only if `connectivityCheck` still answers, then applies
+  `switch` or `boot`.
 - Agents talk over [iroh](https://www.iroh.computer/), found through n0's
   discovery and relays, and only accept the endpoint ids in `peers`. A peer can
   pause or unpin a host, or keep it on an older signed release, but never make

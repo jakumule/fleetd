@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 
 use crate::agent::{Agent, Origin};
 use crate::proto::{self, Answer, Reply, Request};
+use crate::source;
 
 const ALPN: &[u8] = b"fleetd/1";
 
@@ -153,9 +154,9 @@ impl Net {
                     tracing::debug!("{host} requests {request:?}");
                     if let Request::Source(prefix) = request {
                         match agent.source(&prefix) {
-                            Ok((hash, nar)) => {
+                            Ok((hash, path)) => {
                                 proto::write(&mut send, &Answer::Ok(Reply::Source(hash))).await?;
-                                proto::write_blob(&mut send, &nar).await?;
+                                source::dump(&path, &mut send).await?;
                             }
                             Err(e) => {
                                 proto::write(&mut send, &Answer::Err(format!("{e:#}"))).await?;

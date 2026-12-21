@@ -4,7 +4,8 @@
 //!  key                 iroh secret key
 //!  state.json          Saved
 //!  releases/<id>.json  releases handed to the apply unit
-//!  sources/<hash>.nar  source NARs, checked against their narHash
+//!  sources/<hash>      GC roots of the kept sources, linking to their store path
+//!  tmp/                sources being received
 //! ```
 
 use std::io::Write;
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, anyhow, bail, ensure};
+use anyhow::{Context, anyhow, ensure};
 use iroh::SecretKey;
 
 use crate::release::Verified;
@@ -35,9 +36,13 @@ impl Store {
         }
     }
 
-    /// The store at `dir`, creating its directories.
+    /// The store at `dir`, creating its directories and emptying `tmp/`.
     pub fn create(dir: &Path) -> anyhow::Result<Self> {
-        for sub in ["releases", "sources"] {
+        let tmp = dir.join("tmp");
+        if tmp.exists() {
+            std::fs::remove_dir_all(&tmp)?;
+        }
+        for sub in ["releases", "sources", "tmp"] {
             std::fs::create_dir_all(dir.join(sub))?;
         }
         Ok(Self::at(dir))
@@ -70,8 +75,16 @@ impl Store {
         self.dir.join("releases").join(format!("{id}.json"))
     }
 
-    pub fn source(&self, hash: &str) -> PathBuf {
+    /// GC root of the source `hash`.
+    pub fn root(&self, hash: &str) -> PathBuf {
         self.dir.join("sources").join(source::file_name(hash))
+    }
+
+    /// Store path of the kept source `hash`.
+    pub fn source(&self, hash: &str) -> Option<PathBuf> {
+        std::fs::read_link(self.root(hash))
+            .ok()
+            .filter(|path| path.exists())
     }
 
     /// Writes `release` for the apply unit.
@@ -80,27 +93,26 @@ impl Store {
         write_atomic(&path, &serde_json::to_vec(&release.signed)?, 0o644)
     }
 
-    /// A new file next to the sources, for one being received.
-    pub fn incoming(&self) -> PathBuf {
+    /// A new path for a source being received.
+    pub fn tmp(&self) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.dir.join("sources").join(format!("incoming-{n}"))
+        self.dir.join("tmp").join(n.to_string())
     }
 
-    /// Moves the NAR at `nar` in as the source `hash`, if it is one.
-    pub async fn add_source(&self, nar: &Path, hash: &str) -> anyhow::Result<()> {
-        let actual = source::hash(nar).await?;
-        if actual != hash {
-            std::fs::remove_file(nar)?;
-            bail!("source hash mismatch: expected {hash}, got {actual}");
-        }
-        std::fs::rename(nar, self.source(hash))?;
-        Ok(())
+    /// Keeps the store path `path` as the source `hash`, if it is one.
+    pub async fn add_source(&self, path: &Path, hash: &str) -> anyhow::Result<()> {
+        let actual = source::hash(path).await?;
+        ensure!(actual == hash, "source is {actual}, not {hash}");
+        source::root(path, &self.root(hash)).await
     }
 
-    /// Full narHash of the one stored source matching `prefix`.
-    pub fn find_source(&self, prefix: &str) -> anyhow::Result<Option<String>> {
-        let mut found = self.sources()?.filter(|h| source::matches(h, prefix));
+    /// The one kept source matching `prefix`: its narHash and store path.
+    pub fn find_source(&self, prefix: &str) -> anyhow::Result<Option<(String, PathBuf)>> {
+        let mut found = self
+            .sources()?
+            .filter(|h| source::matches(h, prefix))
+            .filter_map(|h| Some((h.clone(), self.source(&h)?)));
         let first = found.next();
         ensure!(found.next().is_none(), "{prefix} matches several sources");
         Ok(first)
@@ -110,8 +122,8 @@ impl Store {
     /// releases other than `keep_release`.
     pub fn prune(&self, keep: &[&str], keep_release: Option<&str>) -> anyhow::Result<()> {
         for hash in self.sources()? {
-            let path = self.source(&hash);
-            let age = std::fs::metadata(&path)?
+            let path = self.root(&hash);
+            let age = std::fs::symlink_metadata(&path)?
                 .modified()?
                 .elapsed()
                 .unwrap_or_default();

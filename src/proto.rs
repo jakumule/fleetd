@@ -2,7 +2,7 @@
 //!
 //! The same frames run over the control socket and over iroh streams: a
 //! `u32` little-endian size, then the JSON message. A source follows its
-//! reply as a blob: a `u64` little-endian size, then the NAR.
+//! reply as a blob: its NAR, up to the end of the stream.
 
 use std::path::{Path, PathBuf};
 
@@ -83,25 +83,11 @@ pub async fn read<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin)) -> anyh
     serde_json::from_slice(&bytes).context("decoding message")
 }
 
-/// Sends the file at `path` as a blob.
-pub async fn write_blob(w: &mut (impl AsyncWrite + Unpin), path: &Path) -> anyhow::Result<()> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let size = file.metadata().await?.len();
-    w.write_all(&size.to_le_bytes()).await?;
-    tokio::io::copy(&mut file, w).await?;
-    w.flush().await?;
-    Ok(())
-}
-
-/// Receives a blob into a new file at `path`.
+/// Receives a blob, up to the end of the stream, into a new file at `path`.
 pub async fn read_blob(r: &mut (impl AsyncRead + Unpin), path: &Path) -> anyhow::Result<()> {
-    let mut size = [0; 8];
-    r.read_exact(&mut size).await?;
-    let size = u64::from_le_bytes(size);
-    ensure!(size <= MAX_BLOB, "source too large");
     let mut file = tokio::fs::File::create(path).await?;
-    let copied = tokio::io::copy(&mut r.take(size), &mut file).await?;
-    ensure!(copied == size, "source truncated");
+    let copied = tokio::io::copy(&mut r.take(MAX_BLOB + 1), &mut file).await?;
+    ensure!(copied <= MAX_BLOB, "source too large");
     file.sync_all().await?;
     Ok(())
 }

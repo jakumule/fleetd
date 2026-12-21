@@ -125,12 +125,9 @@ impl Agent {
 
     /// The source matching `prefix`, to send to a peer.
     pub fn source(&self, prefix: &str) -> anyhow::Result<(String, PathBuf)> {
-        let hash = self
-            .store
+        self.store
             .find_source(prefix)?
-            .ok_or_else(|| anyhow!("no source {prefix}"))?;
-        let path = self.store.source(&hash);
-        Ok((hash, path))
+            .ok_or_else(|| anyhow!("no source {prefix}"))
     }
 
     /// Keeps a release from the CLI and sends it to its targets.
@@ -138,13 +135,9 @@ impl Agent {
         let release = signed.verify(&self.cfg.allowed_signers).await?;
         let hash = &release.release.source;
         match path {
-            Some(path) => {
-                let nar = self.store.incoming();
-                source::dump(&path, &nar).await?;
-                self.store.add_source(&nar, hash).await?;
-            }
+            Some(path) => self.store.add_source(&path, hash).await?,
             None => ensure!(
-                self.store.source(hash).exists(),
+                self.store.source(hash).is_some(),
                 "no source {}",
                 source::short(hash)
             ),
@@ -207,7 +200,7 @@ impl Agent {
     /// Full narHash of the source matching `prefix`, fetched if needed.
     async fn resolve(&self, prefix: &str) -> anyhow::Result<String> {
         match self.store.find_source(prefix)? {
-            Some(hash) => Ok(hash),
+            Some((hash, _)) => Ok(hash),
             None => self.fetch(prefix, None).await,
         }
     }
@@ -218,18 +211,23 @@ impl Agent {
         let mut peers: Vec<&str> = self.net.others(&self.cfg.host).collect();
         peers.sort_by_key(|p| Some(*p) != first);
         for peer in peers {
-            let nar = self.store.incoming();
+            let tmp = self.store.tmp();
+            let nar = tmp.with_extension("nar");
             let fetched = async {
                 let hash = self.net.fetch(peer, prefix, &nar).await?;
                 ensure!(source::matches(&hash, prefix), "sent {hash} for {prefix}");
-                self.store.add_source(&nar, &hash).await?;
+                let actual = source::hash_nar(&nar).await?;
+                ensure!(actual == hash, "sent {actual} as {hash}");
+                let path = source::import(&nar, &tmp).await?;
+                self.store.add_source(&path, &hash).await?;
                 Ok(hash)
             };
-            match fetched.await {
+            let fetched = fetched.await;
+            let _ = std::fs::remove_file(&nar);
+            match fetched {
                 Ok(hash) => return Ok(hash),
                 Err(e) => tracing::debug!("source {prefix} from {peer}: {e:#}"),
             }
-            let _ = std::fs::remove_file(nar);
         }
         Err(anyhow!("no host sent source {prefix}"))
     }
@@ -294,7 +292,7 @@ impl Agent {
     async fn fetch_sources(&self) {
         for release in self.kept() {
             let hash = &release.source;
-            if self.store.source(hash).exists() {
+            if self.store.source(hash).is_some() {
                 continue;
             }
             if let Err(e) = self.fetch(source::digest(hash), Some(&release.from)).await {
@@ -317,7 +315,7 @@ impl Agent {
         };
         let hash = &release.release.source;
         ensure!(
-            self.store.source(hash).exists(),
+            self.store.source(hash).is_some(),
             "source {} not fetched yet",
             source::short(hash)
         );
