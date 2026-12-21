@@ -55,23 +55,25 @@ pub fn flake_ref(dir: &Path, hash: &str) -> String {
     format!("path:{}?narHash={hash}", dir.display())
 }
 
+/// The base64 digest of `hash`.
+pub fn digest(hash: &str) -> &str {
+    hash.strip_prefix("sha256-").unwrap_or(hash)
+}
+
 /// Short form shown to users and accepted as a prefix.
 pub fn short(hash: &str) -> &str {
-    let hash = hash.strip_prefix("sha256-").unwrap_or(hash);
-    &hash[..hash.len().min(8)]
+    let digest = digest(hash);
+    &digest[..digest.len().min(8)]
 }
 
 /// Whether `hash` starts with the short form `prefix`.
 pub fn matches(hash: &str, prefix: &str) -> bool {
-    hash.strip_prefix("sha256-")
-        .unwrap_or(hash)
-        .starts_with(prefix)
+    digest(hash).starts_with(prefix)
 }
 
 /// File name of the NAR of `hash`, which [`from_file_name`] reverses.
 pub fn file_name(hash: &str) -> String {
-    let digest = hash.strip_prefix("sha256-").unwrap_or(hash);
-    format!("{}.nar", digest.replace('/', "_").replace('+', "-"))
+    format!("{}.nar", digest(hash).replace('/', "_").replace('+', "-"))
 }
 
 pub fn from_file_name(name: &str) -> Option<String> {

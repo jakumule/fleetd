@@ -133,7 +133,8 @@ in {
 
     systemd.services."fleetd-apply@" = {
       description = "Apply fleetd release %i";
-      path = [config.nix.package pkgs.iputils pkgs.openssh];
+      # git: flake inputs fetched with the git fetcher.
+      path = [config.nix.package pkgs.git pkgs.iputils pkgs.openssh];
       # Activation runs from inside this unit.
       restartIfChanged = false;
       unitConfig.X-StopOnRemoval = false;

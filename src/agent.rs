@@ -27,8 +27,8 @@ use tokio::sync::Notify;
 use crate::config::Config;
 use crate::net::Net;
 use crate::proto::{Answer, Reply, Request};
-use crate::release::{Signed, Target, Verified};
-use crate::state::{self, Failure, Outcome, Phase, Saved, Status, Verdict};
+use crate::release::{Release, Signed, Target, Verified};
+use crate::state::{self, Applying, Failure, Outcome, Phase, Saved, Status, Verdict};
 use crate::store::Store;
 use crate::{cmd, control, source};
 
@@ -57,9 +57,9 @@ struct Inner {
 
 /// Serves requests and applies releases.
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
-    let store = Store::open(&cfg.state_dir)?;
+    let store = Store::create(&cfg.state_dir)?;
     let saved = Saved::load(&store.state())?;
-    let net = Arc::new(Net::bind(&cfg).await?);
+    let net = Arc::new(Net::bind(store.key()?, &cfg.peers).await?);
     let agent = Arc::new(Agent {
         cfg,
         net: net.clone(),
@@ -81,6 +81,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
 impl Agent {
     pub async fn handle(&self, request: Request, origin: &Origin) -> Answer {
+        let is_status = matches!(request, Request::Status);
         let done = match (request, origin) {
             (Request::Status, _) => Ok(()),
             (Request::SetPaused(paused), _) => self.save(|s| s.paused = paused),
@@ -98,7 +99,9 @@ impl Agent {
             (Request::Releases, Origin::Peer(_)) => return Ok(Reply::Releases(self.releases())),
             (request, _) => Err(anyhow!("{request:?} not accepted from here")),
         };
-        self.wake.notify_one();
+        if !is_status {
+            self.wake.notify_one();
+        }
         done.map(|()| Reply::Status(Box::new(self.status())))
             .map_err(text)
     }
@@ -112,7 +115,6 @@ impl Agent {
             endpoint: self.net.id().to_string(),
             group: self.cfg.group.clone(),
             paused: saved.paused,
-            pinned: saved.pin.is_some(),
             desired: saved.desired(&self.cfg.group).map(|v| v.release.clone()),
             running: release(&saved.running),
             previous: release(&saved.previous),
@@ -204,22 +206,32 @@ impl Agent {
 
     /// Full narHash of the source matching `prefix`, fetched if needed.
     async fn resolve(&self, prefix: &str) -> anyhow::Result<String> {
-        if let Some(hash) = self.store.find_source(prefix)? {
-            return Ok(hash);
+        match self.store.find_source(prefix)? {
+            Some(hash) => Ok(hash),
+            None => self.fetch(prefix, None).await,
         }
-        for peer in self.net.others(&self.cfg.host) {
+    }
+
+    /// Fetches the source matching `prefix` from the first peer that has it,
+    /// trying `first` before the others.
+    async fn fetch(&self, prefix: &str, first: Option<&str>) -> anyhow::Result<String> {
+        let mut peers: Vec<&str> = self.net.others(&self.cfg.host).collect();
+        peers.sort_by_key(|p| Some(*p) != first);
+        for peer in peers {
             let nar = self.store.incoming();
-            match self.net.fetch(peer, prefix, &nar).await {
-                Ok(hash) if source::matches(&hash, prefix) => {
-                    self.store.add_source(&nar, &hash).await?;
-                    return Ok(hash);
-                }
-                Ok(hash) => tracing::warn!("{peer} sent {hash} for {prefix}"),
-                Err(e) => tracing::debug!("{peer}: {e:#}"),
+            let fetched = async {
+                let hash = self.net.fetch(peer, prefix, &nar).await?;
+                ensure!(source::matches(&hash, prefix), "sent {hash} for {prefix}");
+                self.store.add_source(&nar, &hash).await?;
+                Ok(hash)
+            };
+            match fetched.await {
+                Ok(hash) => return Ok(hash),
+                Err(e) => tracing::debug!("source {prefix} from {peer}: {e:#}"),
             }
             let _ = std::fs::remove_file(nar);
         }
-        Err(anyhow!("no host has source {prefix}"))
+        Err(anyhow!("no host sent source {prefix}"))
     }
 
     /// Newest release of every group.
@@ -235,8 +247,8 @@ impl Agent {
 
     async fn run_loop(&self) -> anyhow::Result<()> {
         let applying = self.lock().saved.applying.clone();
-        if let Some((release, instance)) = applying {
-            self.finish(&release, &instance).await?;
+        if let Some(applying) = applying {
+            self.finish(&applying).await?;
         }
         let interval = Duration::from_secs(self.cfg.interval);
         loop {
@@ -278,26 +290,15 @@ impl Agent {
     }
 
     /// Fetches the missing sources of kept releases, so this host can apply
-    /// them and serve them to peers.
+    /// them and serve them to peers, the desired one first.
     async fn fetch_sources(&self) {
-        let missing: Vec<String> = self
-            .kept_sources()
-            .into_iter()
-            .filter(|hash| !self.store.source(hash).exists())
-            .collect();
-        for hash in missing {
-            let digest = hash.strip_prefix("sha256-").unwrap_or(&hash);
-            for peer in self.net.others(&self.cfg.host) {
-                let nar = self.store.incoming();
-                let fetched = match self.net.fetch(peer, digest, &nar).await {
-                    Ok(_) => self.store.add_source(&nar, &hash).await,
-                    Err(e) => Err(e),
-                };
-                match fetched {
-                    Ok(()) => break,
-                    Err(e) => tracing::debug!("source {} from {peer}: {e:#}", source::short(&hash)),
-                }
-                let _ = std::fs::remove_file(nar);
+        for release in self.kept() {
+            let hash = &release.source;
+            if self.store.source(hash).exists() {
+                continue;
+            }
+            if let Err(e) = self.fetch(source::digest(hash), Some(&release.from)).await {
+                tracing::info!("{e:#}");
             }
         }
     }
@@ -306,18 +307,12 @@ impl Agent {
     async fn check(&self) -> anyhow::Result<()> {
         let release = {
             let inner = self.lock();
-            let saved = &inner.saved;
-            let Some(release) = saved.desired(&self.cfg.group).filter(|_| !saved.paused) else {
+            let due = inner
+                .saved
+                .due(&self.cfg.group, state::now(), self.cfg.retry);
+            let Some(release) = due else {
                 return Ok(());
             };
-            let id = release.release.id();
-            let running = saved.running.as_ref().is_some_and(|r| r.release.id() == id);
-            let held = saved.failure.as_ref().is_some_and(|f| {
-                f.id == id && (f.rejected || state::now().saturating_sub(f.at) < self.cfg.retry)
-            });
-            if running || held {
-                return Ok(());
-            }
             release.clone()
         };
         let hash = &release.release.source;
@@ -327,46 +322,49 @@ impl Agent {
             source::short(hash)
         );
 
-        let id = release.release.id();
-        let instance = format!("{id}-{:x}", state::now());
-        self.store.put_release(&release)?;
-        self.save(|s| s.applying = Some((release.clone(), instance.clone())))?;
-        tracing::info!("applying {id}");
+        let applying = Applying {
+            instance: format!("{}-{:x}", release.release.id(), state::now()),
+            release,
+        };
+        self.store.put_release(&applying.release)?;
+        self.save(|s| s.applying = Some(applying.clone()))?;
+        tracing::info!("applying {}", applying.instance);
         let started = cmd::run(Command::new("systemctl").args([
             "start",
             "--no-block",
             "--no-ask-password",
-            &format!("fleetd-apply@{instance}.service"),
+            &unit(&applying.instance),
         ]))
         .await;
         if let Err(e) = started {
             self.save(|s| s.applying = None)?;
             return Err(e);
         }
-        self.finish(&release, &instance).await
+        self.finish(&applying).await
     }
 
-    /// Waits for the apply unit `instance` and records its outcome.
-    async fn finish(&self, release: &Verified, instance: &str) -> anyhow::Result<()> {
+    /// Waits for the apply unit and records its outcome.
+    async fn finish(&self, applying: &Applying) -> anyhow::Result<()> {
+        let Applying { release, instance } = applying;
         self.lock().phase = Phase::Applying {
             id: release.release.id(),
+            source: release.release.source.clone(),
         };
         let outcome = loop {
             tokio::time::sleep(POLL).await;
-            let active = Command::new("systemctl")
-                .args([
-                    "is-active",
-                    "--quiet",
-                    &format!("fleetd-apply@{instance}.service"),
-                ])
-                .status()
-                .await
-                .is_ok_and(|s| s.success());
+            let show = cmd::run(Command::new("systemctl").args([
+                "show",
+                "--property=ActiveState,Job",
+                "--value",
+                &unit(instance),
+            ]))
+            .await?;
+            // Read after `show`, so an outcome written as the unit ends is seen.
             match self.outcome(instance) {
                 Some(outcome) => break outcome,
-                None if !active => {
+                None if ended(&show) => {
                     break Outcome {
-                        instance: instance.to_owned(),
+                        instance: instance.clone(),
                         verdict: Verdict::Failed,
                         error: Some("apply unit ended without an outcome".into()),
                     };
@@ -386,7 +384,7 @@ impl Agent {
                     saved.failure = Some(Failure {
                         id,
                         error: outcome.error.unwrap_or_default(),
-                        rejected: verdict == Verdict::Rejected,
+                        verdict,
                         at: state::now(),
                     });
                 }
@@ -401,30 +399,32 @@ impl Agent {
         (outcome.instance == instance).then_some(outcome)
     }
 
-    fn kept_sources(&self) -> Vec<String> {
+    /// Releases whose sources are kept, the desired one first.
+    fn kept(&self) -> Vec<Release> {
         let inner = self.lock();
         let saved = &inner.saved;
-        let applying = saved.applying.as_ref().map(|(v, _)| v);
+        let applying = saved.applying.as_ref().map(|a| &a.release);
         saved
-            .groups
-            .values()
+            .desired(&self.cfg.group)
+            .into_iter()
+            .chain(saved.groups.values())
             .chain(&saved.pin)
             .chain(&saved.running)
             .chain(&saved.previous)
             .chain(applying)
-            .map(|v| v.release.source.clone())
+            .map(|v| v.release.clone())
             .collect()
     }
 
     fn prune(&self) -> anyhow::Result<()> {
-        let keep = self.kept_sources();
-        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+        let kept = self.kept();
+        let keep: Vec<&str> = kept.iter().map(|r| r.source.as_str()).collect();
         let applying = self
             .lock()
             .saved
             .applying
             .as_ref()
-            .map(|(v, _)| v.release.id());
+            .map(|a| a.release.release.id());
         self.store.prune(&keep, applying.as_deref())
     }
 
@@ -444,4 +444,31 @@ impl Agent {
 #[allow(clippy::needless_pass_by_value)] // used with `map_err`
 fn text(e: anyhow::Error) -> String {
     format!("{e:#}")
+}
+
+fn unit(instance: &str) -> String {
+    format!("fleetd-apply@{instance}.service")
+}
+
+/// Whether `systemctl show --property=ActiveState,Job --value` describes a
+/// unit that ran and has no pending job. A running oneshot is `activating`.
+fn ended(show: &str) -> bool {
+    let mut lines = show.lines();
+    let state = lines.next().unwrap_or_default();
+    let job = lines.next().unwrap_or_default();
+    matches!(state, "inactive" | "failed") && job.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ended;
+
+    #[test]
+    fn unit_end() {
+        assert!(ended("inactive\n"));
+        assert!(ended("failed\n"));
+        assert!(!ended("activating\n"));
+        assert!(!ended("active\n"));
+        assert!(!ended("inactive\n187611"));
+    }
 }

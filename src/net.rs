@@ -9,8 +9,6 @@
 //! answer, then the blob of a source.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,9 +20,7 @@ use iroh::{Endpoint, EndpointId, RelayProtocolVersion, SecretKey};
 use tokio::sync::Semaphore;
 
 use crate::agent::{Agent, Origin};
-use crate::config::Config;
 use crate::proto::{self, Answer, Reply, Request};
-use crate::store::Store;
 
 const ALPN: &[u8] = b"fleetd/1";
 
@@ -44,10 +40,8 @@ pub struct Net {
 }
 
 impl Net {
-    pub async fn bind(cfg: &Config) -> anyhow::Result<Self> {
-        let key = load_key(&Store::open(&cfg.state_dir)?.key())?;
-        let peers = cfg
-            .peers
+    pub async fn bind(key: SecretKey, peers: &BTreeMap<String, String>) -> anyhow::Result<Self> {
+        let peers = peers
             .iter()
             .map(|(host, id)| {
                 let id = id
@@ -102,7 +96,7 @@ impl Net {
     /// Fetches the source matching `prefix` from `host` into `nar`,
     /// returning the narHash `host` claims for it.
     pub async fn fetch(&self, host: &str, prefix: &str, nar: &Path) -> anyhow::Result<String> {
-        tokio::time::timeout(TRANSFER_TIMEOUT, async {
+        let (conn, hash, mut recv) = tokio::time::timeout(TIMEOUT, async {
             let (conn, mut send, mut recv) = self.open(host).await?;
             proto::write(&mut send, &Request::Source(prefix.to_owned())).await?;
             send.finish()?;
@@ -110,12 +104,15 @@ impl Net {
             let Reply::Source(hash) = answer.map_err(anyhow::Error::msg)? else {
                 anyhow::bail!("unexpected reply");
             };
-            proto::read_blob(&mut recv, nar).await?;
-            conn.close(0u32.into(), b"done");
-            Ok(hash)
+            Ok((conn, hash, recv))
         })
         .await
-        .map_err(|_| anyhow!("{host} did not send the source in time"))?
+        .map_err(|_| anyhow!("{host} did not answer"))??;
+        tokio::time::timeout(TRANSFER_TIMEOUT, proto::read_blob(&mut recv, nar))
+            .await
+            .map_err(|_| anyhow!("{host} did not send the source in time"))??;
+        conn.close(0u32.into(), b"done");
+        Ok(hash)
     }
 
     async fn open(&self, host: &str) -> anyhow::Result<(Connection, SendStream, RecvStream)> {
@@ -180,32 +177,5 @@ impl Net {
                 }
             });
         }
-    }
-}
-
-/// Loads the secret key, generating it owner-only on first use.
-fn load_key(path: &Path) -> anyhow::Result<SecretKey> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let bytes: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| anyhow!("{} is not a 32-byte key", path.display()))?;
-            Ok(SecretKey::from_bytes(&bytes))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let key = SecretKey::generate();
-            let tmp = path.with_extension("tmp");
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(&key.to_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(tmp, path)?;
-            Ok(key)
-        }
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }

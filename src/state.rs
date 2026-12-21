@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::release::{Release, Verified};
+use crate::release::{Release, Target, Verified};
+use crate::store::write_atomic;
 
 /// State surviving agent restarts.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -22,9 +22,15 @@ pub struct Saved {
     pub running: Option<Verified>,
     pub previous: Option<Verified>,
     pub failure: Option<Failure>,
-    /// Release handed to the apply unit instance, whose outcome is not read
-    /// yet.
-    pub applying: Option<(Verified, String)>,
+    /// Release handed to the apply unit, whose outcome is not read yet.
+    pub applying: Option<Applying>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Applying {
+    pub release: Verified,
+    /// Apply unit instance: `<release id>-<attempt>`.
+    pub instance: String,
 }
 
 /// An apply that did not end with the release running.
@@ -33,8 +39,8 @@ pub struct Failure {
     /// Release id.
     pub id: String,
     pub error: String,
-    /// Never applied again; a newer release is needed.
-    pub rejected: bool,
+    /// Failed or rejected.
+    pub verdict: Verdict,
     /// Unix time in seconds.
     pub at: u64,
 }
@@ -69,6 +75,8 @@ pub enum Phase {
     },
     Applying {
         id: String,
+        /// narHash of its source.
+        source: String,
     },
 }
 
@@ -80,7 +88,6 @@ pub struct Status {
     pub endpoint: String,
     pub group: String,
     pub paused: bool,
-    pub pinned: bool,
     /// Release the host should run.
     pub desired: Option<Release>,
     pub running: Option<Release>,
@@ -114,16 +121,35 @@ impl Saved {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        write_atomic(path, &serde_json::to_vec_pretty(self)?)
+        write_atomic(path, &serde_json::to_vec_pretty(self)?, 0o600)
     }
 
     /// The release this host should run.
     pub fn desired(&self, group: &str) -> Option<&Verified> {
         self.pin.as_ref().or_else(|| self.groups.get(group))
     }
+
+    /// The release to apply now: the desired one, unless paused, running,
+    /// rejected, or failed less than `retry` seconds ago.
+    pub fn due(&self, group: &str, now: u64, retry: u64) -> Option<&Verified> {
+        let release = self.desired(group).filter(|_| !self.paused)?;
+        let id = release.release.id();
+        let running = self.running.as_ref().is_some_and(|r| r.release.id() == id);
+        let held = self.failure.as_ref().is_some_and(|f| {
+            f.id == id && (f.verdict == Verdict::Rejected || now.saturating_sub(f.at) < retry)
+        });
+        (!running && !held).then_some(release)
+    }
 }
 
 impl Status {
+    /// Whether the host runs a pin instead of its group's release.
+    pub fn pinned(&self) -> bool {
+        self.desired
+            .as_ref()
+            .is_some_and(|r| matches!(r.target, Target::Host(_)))
+    }
+
     /// The failure of the desired release.
     pub fn current_failure(&self) -> Option<&Failure> {
         let desired = self.desired.as_ref()?;
@@ -144,7 +170,7 @@ impl Status {
             State::Deployed
         } else {
             match self.current_failure() {
-                Some(f) if f.rejected => State::Rejected,
+                Some(f) if f.verdict == Verdict::Rejected => State::Rejected,
                 Some(_) => State::Failed,
                 None => State::Pending,
             }
@@ -168,26 +194,22 @@ impl fmt::Display for State {
     }
 }
 
-/// Writes `bytes` so a crash never leaves a truncated file.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+/// Unix time in seconds.
+pub fn now() -> u64 {
+    millis() / 1000
 }
 
-pub fn now() -> u64 {
+/// Unix time in milliseconds.
+pub fn millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::release::Target;
+    use crate::release::Signed;
 
     fn release(seq: u64) -> Release {
         Release {
@@ -204,7 +226,6 @@ mod tests {
             endpoint: "i".into(),
             group: "default".into(),
             paused: false,
-            pinned: false,
             desired: Some(release(2)),
             running: Some(release(1)),
             previous: None,
@@ -218,11 +239,14 @@ mod tests {
         let failure = Failure {
             id: release(2).id(),
             error: "e".into(),
-            rejected: false,
+            verdict: Verdict::Failed,
             at: 0,
         };
         let waiting = Phase::Waiting { reason: "r".into() };
-        let applying = Phase::Applying { id: "2".into() };
+        let applying = Phase::Applying {
+            id: "2".into(),
+            source: "sha256-AAAA".into(),
+        };
         let cases = [
             (status(Phase::Idle), State::Pending),
             (
@@ -242,7 +266,7 @@ mod tests {
             (
                 Status {
                     failure: Some(Failure {
-                        rejected: true,
+                        verdict: Verdict::Rejected,
                         ..failure.clone()
                     }),
                     ..status(Phase::Idle)
@@ -287,12 +311,91 @@ mod tests {
         }
     }
 
+    fn verified(seq: u64) -> Verified {
+        let signed = Signed {
+            payload: String::new(),
+            signature: String::new(),
+        };
+        Verified {
+            release: release(seq),
+            signed,
+        }
+    }
+
+    #[test]
+    fn due_release() {
+        let failed = |verdict, at| Failure {
+            id: release(2).id(),
+            error: "e".into(),
+            verdict,
+            at,
+        };
+        let base = || Saved {
+            groups: [("default".into(), verified(2))].into(),
+            running: Some(verified(1)),
+            ..Saved::default()
+        };
+        let cases = [
+            (base(), Some(2)),
+            (
+                Saved {
+                    paused: true,
+                    ..base()
+                },
+                None,
+            ),
+            (
+                Saved {
+                    running: Some(verified(2)),
+                    ..base()
+                },
+                None,
+            ),
+            (
+                Saved {
+                    pin: Some(verified(3)),
+                    ..base()
+                },
+                Some(3),
+            ),
+            (
+                Saved {
+                    failure: Some(failed(Verdict::Failed, 950)),
+                    ..base()
+                },
+                None,
+            ),
+            (
+                Saved {
+                    failure: Some(failed(Verdict::Failed, 500)),
+                    ..base()
+                },
+                Some(2),
+            ),
+            (
+                Saved {
+                    failure: Some(failed(Verdict::Rejected, 0)),
+                    ..base()
+                },
+                None,
+            ),
+            (Saved::default(), None),
+        ];
+        for (saved, due) in cases {
+            let got = saved.due("default", 1000, 300).map(|v| v.release.seq);
+            assert_eq!(got, due, "{saved:?}");
+        }
+    }
+
     #[test]
     fn status_round_trips_every_phase() {
         let phases = [
             Phase::Idle,
             Phase::Waiting { reason: "r".into() },
-            Phase::Applying { id: "a".into() },
+            Phase::Applying {
+                id: "a".into(),
+                source: "s".into(),
+            },
         ];
         for phase in phases {
             let status = status(phase);

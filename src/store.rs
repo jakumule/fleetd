@@ -1,42 +1,65 @@
-//! The agent's files in its state dir.
+//! The agent's files in its state dir, which the root apply unit reads.
 //!
 //! ```text
-//!  key              iroh secret key
-//!  state.json       Saved
-//!  releases/<id>    releases handed to the apply unit
-//!  sources/<hash>   source NARs, checked against their narHash
+//!  key                 iroh secret key
+//!  state.json          Saved
+//!  releases/<id>.json  releases handed to the apply unit
+//!  sources/<hash>.nar  source NARs, checked against their narHash
 //! ```
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
+use iroh::SecretKey;
 
 use crate::release::Verified;
 use crate::source;
-use crate::state::write_atomic;
 
-/// How long an unreferenced source is kept, e.g. one resolved for a pin
-/// still being signed.
-const GRACE: Duration = Duration::from_secs(3600);
+/// How long an unreferenced source is kept: one resolved for a pin still
+/// being signed, or sent with a pin its host has yet to fetch.
+const GRACE: Duration = Duration::from_hours(7 * 24);
 
 pub struct Store {
     dir: PathBuf,
 }
 
 impl Store {
-    pub fn open(dir: &Path) -> anyhow::Result<Self> {
+    /// The store at `dir`, as is.
+    pub fn at(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
+        }
+    }
+
+    /// The store at `dir`, creating its directories.
+    pub fn create(dir: &Path) -> anyhow::Result<Self> {
         for sub in ["releases", "sources"] {
             std::fs::create_dir_all(dir.join(sub))?;
         }
-        Ok(Self {
-            dir: dir.to_owned(),
-        })
+        Ok(Self::at(dir))
     }
 
-    pub fn key(&self) -> PathBuf {
-        self.dir.join("key")
+    /// The iroh secret key, generated on first use.
+    pub fn key(&self) -> anyhow::Result<SecretKey> {
+        let path = self.dir.join("key");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let bytes: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow!("{} is not a 32-byte key", path.display()))?;
+                Ok(SecretKey::from_bytes(&bytes))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let key = SecretKey::generate();
+                write_atomic(&path, &key.to_bytes(), 0o600)?;
+                Ok(key)
+            }
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
     }
 
     pub fn state(&self) -> PathBuf {
@@ -54,7 +77,7 @@ impl Store {
     /// Writes `release` for the apply unit.
     pub fn put_release(&self, release: &Verified) -> anyhow::Result<()> {
         let path = self.release(&release.release.id());
-        write_atomic(&path, &serde_json::to_vec(&release.signed)?)
+        write_atomic(&path, &serde_json::to_vec(&release.signed)?, 0o644)
     }
 
     /// A new file next to the sources, for one being received.
@@ -112,4 +135,19 @@ impl Store {
             .filter_map(Result::ok)
             .filter_map(|e| source::from_file_name(&e.file_name().to_string_lossy())))
     }
+}
+
+/// Writes `bytes` with `mode` so a crash never leaves a truncated file.
+pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
 }

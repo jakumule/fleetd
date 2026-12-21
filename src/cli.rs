@@ -1,7 +1,6 @@
 //! Commands of the `fleet` binary and the status table.
 
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use clap::{Args, Parser, Subcommand};
@@ -48,6 +47,7 @@ enum Command {
     Pin {
         host: String,
         /// Source id from `fleet status`; the local flake by default.
+        #[arg(conflicts_with = "flake")]
         source: Option<String>,
         #[command(flatten)]
         flake: Flake,
@@ -80,17 +80,13 @@ pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let cfg = Config::load(&cli.config)?;
     let replies = match cli.command {
-        Command::Agent | Command::Apply { .. } => {
-            let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .without_time()
-                .with_ansi(false)
-                .init();
-            return match cli.command {
-                Command::Apply { instance } => apply::run(&cfg, &instance).await,
-                _ => agent::run(cfg).await,
-            };
+        Command::Agent => {
+            init_tracing();
+            return agent::run(cfg).await;
+        }
+        Command::Apply { instance } => {
+            init_tracing();
+            return apply::run(&cfg, &instance).await;
         }
         Command::Id => {
             let status = status(control::send(&cfg.socket, &cfg.host, Request::Status).await?)?;
@@ -153,7 +149,7 @@ async fn release(
     };
     let release = Release {
         target,
-        seq: millis(),
+        seq: state::millis(),
         source: hash,
         from: cfg.host.clone(),
     };
@@ -240,7 +236,7 @@ fn row(s: &Status) -> [String; 6] {
     let state = s.state();
     let desired = s.desired.as_ref().map_or("-", |r| source::short(&r.source));
     let detail = match (&s.phase, s.current_failure()) {
-        (Phase::Applying { .. }, _) => format!("applying {desired}"),
+        (Phase::Applying { source, .. }, _) => format!("applying {}", source::short(source)),
         (Phase::Waiting { reason }, _) if state == State::Waiting => reason.clone(),
         (_, Some(f)) => {
             let ago = state::now().saturating_sub(f.at) / 60;
@@ -249,7 +245,7 @@ fn row(s: &Status) -> [String; 6] {
         _ if state == State::Pending => format!("next {desired}"),
         _ => String::new(),
     };
-    let group = if s.pinned {
+    let group = if s.pinned() {
         format!("{} (pinned)", s.group)
     } else {
         s.group.clone()
@@ -273,8 +269,11 @@ fn row(s: &Status) -> [String; 6] {
     ]
 }
 
-fn millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .without_time()
+        .with_ansi(false)
+        .init();
 }
