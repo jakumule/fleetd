@@ -1,0 +1,90 @@
+//! Building a host's system and activating it with a rollback.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::anyhow;
+use tokio::process::Command;
+
+use crate::cmd;
+use crate::config::{Config, Mode};
+use crate::state::Verdict;
+
+const PROFILE: &str = "/nix/var/nix/profiles/system";
+
+/// The running system.
+pub fn current_system() -> anyhow::Result<PathBuf> {
+    Ok(std::fs::canonicalize("/run/current-system")?)
+}
+
+/// Whether `host` answers a ping within `secs`.
+pub async fn reachable(host: &str, secs: u32) -> bool {
+    Command::new("ping")
+        .args(["-c1", &format!("-w{secs}"), host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+/// Builds the system of `host` from the flake `flake`, kept alive by a GC
+/// root at `out_link`, if any.
+pub async fn build(flake: &str, host: &str, out_link: Option<&Path>) -> anyhow::Result<PathBuf> {
+    let mut nix = Command::new("nix");
+    nix.args(["build", "--print-out-paths", "--no-update-lock-file"]);
+    match out_link {
+        Some(link) => nix.arg("--out-link").arg(link),
+        None => nix.arg("--no-link"),
+    };
+    nix.arg(format!(
+        "{flake}#nixosConfigurations.{host}.config.system.build.toplevel"
+    ));
+    Ok(cmd::run(&mut nix).await?.into())
+}
+
+/// Activates `system`, keeping it only if `connectivity_check` still answers.
+///
+/// A `system` already running skips the trial, not the final `mode` step,
+/// which an earlier attempt may have failed.
+pub async fn activate(cfg: &Config, system: &Path) -> Result<(), (Verdict, anyhow::Error)> {
+    let failed = |e: anyhow::Error| (Verdict::Failed, e);
+    let previous = current_system().map_err(failed)?;
+    if system != previous {
+        if let Err(e) = switch(system, "test").await {
+            rollback(&previous).await;
+            return Err(failed(e));
+        }
+        if !reachable(&cfg.connectivity_check, 30).await {
+            rollback(&previous).await;
+            let e = anyhow!("{} unreachable after activation", cfg.connectivity_check);
+            return Err((Verdict::Rejected, e));
+        }
+    }
+
+    cmd::run(
+        Command::new("nix-env")
+            .args(["--profile", PROFILE, "--set"])
+            .arg(system),
+    )
+    .await
+    .map_err(failed)?;
+    let action = match cfg.mode {
+        Mode::Switch => "switch",
+        Mode::Boot => "boot",
+    };
+    switch(system, action).await.map_err(failed)
+}
+
+async fn rollback(previous: &Path) {
+    tracing::warn!("rolling back to {}", previous.display());
+    if let Err(e) = switch(previous, "test").await {
+        tracing::error!("rollback failed: {e:#}");
+    }
+}
+
+async fn switch(system: &Path, action: &str) -> anyhow::Result<()> {
+    cmd::run(Command::new(system.join("bin/switch-to-configuration")).arg(action)).await?;
+    Ok(())
+}

@@ -1,0 +1,280 @@
+//! Commands of the `fleet` binary and the status table.
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::anyhow;
+use clap::{Args, Parser, Subcommand};
+use futures::future::join_all;
+use tracing_subscriber::EnvFilter;
+
+use crate::config::Config;
+use crate::proto::{Reply, Request};
+use crate::release::{Release, Signed, Target};
+use crate::state::{self, Phase, State, Status};
+use crate::{agent, apply, control, nixos, source};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Settings written by the NixOS module.
+    #[arg(long, default_value = "/etc/fleetd.json")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run this host's agent.
+    Agent,
+    /// Apply a release kept by the agent; run by `fleetd-apply@.service`.
+    #[command(hide = true)]
+    Apply { instance: String },
+    /// Print the endpoint id of this host's agent, to declare it as a peer.
+    Id,
+    /// Show the state of hosts, every one by default.
+    Status {
+        /// Hosts to show.
+        hosts: Vec<String>,
+    },
+    /// Release the local flake to a group, this host's by default.
+    Deploy {
+        group: Option<String>,
+        #[command(flatten)]
+        flake: Flake,
+    },
+    /// Make a host run a release instead of its group's.
+    Pin {
+        host: String,
+        /// Source id from `fleet status`; the local flake by default.
+        source: Option<String>,
+        #[command(flatten)]
+        flake: Flake,
+    },
+    /// Make a host follow its group again.
+    Unpin { host: String },
+    /// Stop applying releases on hosts, this one by default.
+    Pause(Hosts),
+    /// Apply releases again on hosts, this one by default.
+    Resume(Hosts),
+}
+
+#[derive(Args)]
+struct Flake {
+    /// Flake to release.
+    #[arg(long, default_value = ".")]
+    flake: String,
+}
+
+#[derive(Args)]
+struct Hosts {
+    /// Hosts to act on.
+    hosts: Vec<String>,
+    /// Every host of the fleet.
+    #[arg(long, conflicts_with = "hosts")]
+    all: bool,
+}
+
+pub async fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let cfg = Config::load(&cli.config)?;
+    let replies = match cli.command {
+        Command::Agent | Command::Apply { .. } => {
+            let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .without_time()
+                .with_ansi(false)
+                .init();
+            return match cli.command {
+                Command::Apply { instance } => apply::run(&cfg, &instance).await,
+                _ => agent::run(cfg).await,
+            };
+        }
+        Command::Id => {
+            let status = status(control::send(&cfg.socket, &cfg.host, Request::Status).await?)?;
+            println!("{}", status.endpoint);
+            return Ok(());
+        }
+        Command::Status { hosts } => {
+            let hosts = if hosts.is_empty() { cfg.hosts() } else { hosts };
+            each(&cfg, hosts, &Request::Status).await
+        }
+        Command::Deploy { group, flake } => {
+            let group = group.unwrap_or_else(|| cfg.group.clone());
+            release(&cfg, Target::Group(group), None, &flake.flake).await?;
+            each(&cfg, cfg.hosts(), &Request::Status).await
+        }
+        Command::Pin {
+            host,
+            source,
+            flake,
+        } => {
+            release(&cfg, Target::Host(host.clone()), source, &flake.flake).await?;
+            each(&cfg, vec![host], &Request::Status).await
+        }
+        Command::Unpin { host } => each(&cfg, vec![host], &Request::Unpin).await,
+        Command::Pause(hosts) => each(&cfg, hosts.select(&cfg), &Request::SetPaused(true)).await,
+        Command::Resume(hosts) => each(&cfg, hosts.select(&cfg), &Request::SetPaused(false)).await,
+    };
+    print(&replies);
+    let failed = replies.iter().filter(|(_, r)| r.is_err()).count();
+    anyhow::ensure!(failed == 0, "{failed} host(s) failed");
+    Ok(())
+}
+
+/// Signs a release for `target` and hands it to this host's agent.
+///
+/// Its source is the one matching `source`, or the local flake, built for
+/// this host first as a check.
+async fn release(
+    cfg: &Config,
+    target: Target,
+    source: Option<String>,
+    flake: &str,
+) -> anyhow::Result<()> {
+    let (hash, path) = if let Some(prefix) = source {
+        let reply = control::send(&cfg.socket, &cfg.host, Request::Resolve(prefix)).await?;
+        let Reply::Source(hash) = reply else {
+            return Err(anyhow!("unexpected reply"));
+        };
+        (hash, None)
+    } else {
+        let local = source::inspect(flake).await?;
+        eprintln!("building {} from {}", cfg.host, source::short(&local.hash));
+        nixos::build(
+            &source::flake_ref(&local.path, &local.hash),
+            &cfg.host,
+            None,
+        )
+        .await?;
+        (local.hash, Some(local.path))
+    };
+    let release = Release {
+        target,
+        seq: millis(),
+        source: hash,
+        from: cfg.host.clone(),
+    };
+    eprintln!(
+        "signing release {} of {}",
+        release.id(),
+        source::short(&release.source)
+    );
+    let program = std::env::var("FLEET_SIGN_PROGRAM").unwrap_or_else(|_| "ssh-keygen".into());
+    let signed = Signed::sign(&release, &cfg.signing_key, &program).await?;
+    let publish = Request::Publish {
+        release: signed,
+        path,
+    };
+    control::send(&cfg.socket, &cfg.host, publish).await?;
+    Ok(())
+}
+
+impl Hosts {
+    fn select(self, cfg: &Config) -> Vec<String> {
+        if self.all {
+            cfg.hosts()
+        } else if self.hosts.is_empty() {
+            vec![cfg.host.clone()]
+        } else {
+            self.hosts
+        }
+    }
+}
+
+/// Sends `request` to every host concurrently, through this host's agent.
+async fn each(
+    cfg: &Config,
+    hosts: Vec<String>,
+    request: &Request,
+) -> Vec<(String, anyhow::Result<Status>)> {
+    let replies = join_all(
+        hosts
+            .iter()
+            .map(|h| async { status(control::send(&cfg.socket, h, request.clone()).await?) }),
+    )
+    .await;
+    hosts.into_iter().zip(replies).collect()
+}
+
+fn status(reply: Reply) -> anyhow::Result<Status> {
+    match reply {
+        Reply::Status(status) => Ok(*status),
+        _ => Err(anyhow!("unexpected reply")),
+    }
+}
+
+fn print(replies: &[(String, anyhow::Result<Status>)]) {
+    let rows: Vec<[String; 6]> = replies
+        .iter()
+        .map(|(host, reply)| match reply {
+            Ok(s) => row(s),
+            Err(e) => [
+                host.clone(),
+                String::new(),
+                "error".into(),
+                String::new(),
+                String::new(),
+                format!("{e:#}"),
+            ],
+        })
+        .collect();
+    let header = ["HOST", "GROUP", "STATE", "RUNNING", "PREVIOUS", "DETAIL"].map(String::from);
+    let mut widths = [0; 5];
+    for row in std::iter::once(&header).chain(&rows) {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    for row in std::iter::once(&header).chain(&rows) {
+        for (w, cell) in widths.iter().zip(row) {
+            print!("{cell:w$}  ");
+        }
+        println!("{}", row[5]);
+    }
+}
+
+fn row(s: &Status) -> [String; 6] {
+    let state = s.state();
+    let desired = s.desired.as_ref().map_or("-", |r| source::short(&r.source));
+    let detail = match (&s.phase, s.current_failure()) {
+        (Phase::Applying { .. }, _) => format!("applying {desired}"),
+        (Phase::Waiting { reason }, _) if state == State::Waiting => reason.clone(),
+        (_, Some(f)) => {
+            let ago = state::now().saturating_sub(f.at) / 60;
+            format!("{desired} {ago}m ago: {}", f.error)
+        }
+        _ if state == State::Pending => format!("next {desired}"),
+        _ => String::new(),
+    };
+    let group = if s.pinned {
+        format!("{} (pinned)", s.group)
+    } else {
+        s.group.clone()
+    };
+    let mut state_text = state.to_string();
+    if s.paused && state != State::Paused {
+        state_text.push_str(" (paused)");
+    }
+    let short = |r: &Option<Release>| {
+        r.as_ref()
+            .map_or("-", |r| source::short(&r.source))
+            .to_owned()
+    };
+    [
+        s.host.clone(),
+        group,
+        state_text,
+        short(&s.running),
+        short(&s.previous),
+        detail,
+    ]
+}
+
+fn millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
