@@ -111,6 +111,8 @@ in {
       after = ["network-online.target"];
       path = [config.nix.package config.systemd.package pkgs.openssh];
       environment.XDG_CACHE_HOME = "%C/fleetd";
+      # The agent reads its settings from /etc at startup.
+      restartTriggers = [settings];
       # Keep retrying: a dead agent cannot apply the fix.
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = {

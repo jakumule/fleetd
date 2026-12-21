@@ -46,7 +46,8 @@ $ fleet id                     # endpoint id of this host's agent
   pause or unpin a host, or keep it on an older signed release, but never make
   it run anything unsigned.
 - The CLI talks to its host's agent over `/run/fleetd/control.sock`, which
-  relays requests for other hosts. Its directory is restricted to `users`.
+  relays requests for other hosts. Its directory is restricted to `users`,
+  which takes effect from their next login.
 
 ## NixOS
 
