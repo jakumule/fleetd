@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use anyhow::anyhow;
+use std::os::fd::AsFd;
+
+use anyhow::{Context, anyhow, ensure};
 use tokio::process::Command;
 
 use crate::cmd;
@@ -40,6 +42,41 @@ pub async fn build(flake: &str, host: &str, out_link: Option<&Path>) -> anyhow::
     };
     nix.arg(toplevel(flake, host));
     Ok(cmd::run(&mut nix).await?.into())
+}
+
+/// Builds the system of `host` from the flake `flake` in the terminal,
+/// through nix-output-monitor when it is on the `PATH`.
+pub async fn build_shown(flake: &str, host: &str) -> anyhow::Result<()> {
+    let mut nix = Command::new("nix");
+    nix.args(["build", "--no-link", "--no-update-lock-file"])
+        .arg(toplevel(flake, host))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let status = if on_path("nom") {
+        let mut nix = nix
+            .args(["--log-format", "internal-json", "-v"])
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let log = nix.stderr.take().context("nix stderr")?.into_owned_fd()?;
+        // nom draws on stdout; keep stdout for the status table.
+        let nom = Command::new("nom")
+            .arg("--json")
+            .stdin(log)
+            .stdout(std::io::stderr().as_fd().try_clone_to_owned()?)
+            .status();
+        let (status, _) = tokio::join!(nix.wait(), nom);
+        status?
+    } else {
+        nix.status().await?
+    };
+    ensure!(status.success(), "building {host} failed");
+    Ok(())
+}
+
+/// Whether `program` is in a directory of the `PATH`.
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
 /// Evaluates the system of `host` from the flake `flake`, without building it.

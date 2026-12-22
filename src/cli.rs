@@ -181,7 +181,7 @@ async fn release(
 async fn check(cfg: &Config, target: &Target, flake: &str, local: &Local) -> anyhow::Result<()> {
     if !local.skip_build {
         eprintln!("building {}", cfg.host);
-        nixos::build(flake, &cfg.host, None).await?;
+        nixos::build_shown(flake, &cfg.host).await?;
     }
     if local.skip_eval {
         return Ok(());

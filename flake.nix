@@ -20,9 +20,13 @@
         };
         cargoLock.lockFile = ./Cargo.lock;
         # iroh's TLS backend links nixpkgs' AWS-LC.
-        nativeBuildInputs = [pkgs.pkg-config pkgs.rustPlatform.bindgenHook];
+        nativeBuildInputs = [pkgs.pkg-config pkgs.rustPlatform.bindgenHook pkgs.makeWrapper];
         buildInputs = [pkgs.aws-lc];
         nativeCheckInputs = [pkgs.openssh];
+        # nix-output-monitor shows the CLI's check builds.
+        postFixup = ''
+          wrapProgram $out/bin/fleet --suffix PATH : ${pkgs.lib.makeBinPath [pkgs.nix-output-monitor]}
+        '';
         meta.mainProgram = "fleet";
       };
     });
