@@ -55,7 +55,6 @@ in {
         releases; only signed releases are applied.
       '';
     };
-    installCli = lib.mkEnableOption "the `fleet` CLI in the system packages";
     users = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [];
@@ -84,7 +83,6 @@ in {
 
   config = lib.mkIf cfg.enable {
     environment.etc."fleetd.json".source = settings;
-    environment.systemPackages = lib.mkIf cfg.installCli [cfg.package];
 
     users.users.fleetd = {
       isSystemUser = true;

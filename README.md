@@ -66,8 +66,8 @@ services.fleetd = {
 };
 ```
 
-The `fleet` CLI is not installed unless `installCli` is set: add the package
-to a dev shell instead to use the version a flake pins. A new host first runs
+The module only runs the agent and the apply unit: get the `fleet` CLI from the
+package, e.g. in a dev shell to use the version a flake pins. A new host first runs
 the agent without peers, then `fleet id` gives the endpoint id to add to every
 host's `peers`. See `nix/module.nix` for every
 option.
