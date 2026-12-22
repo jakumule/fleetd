@@ -4,7 +4,8 @@
 //! ```text
 //!  fleet deploy/pin ──Publish──> agent ──Offer──> peers (group: all, pin: its host)
 //!
-//!  every `interval`, or when woken by a request:
+//!  every `interval` (10s while no peer answers), or when woken by a
+//!  request or by a peer reaching it again:
 //!    sync: newest group releases from every peer
 //!    fetch the sources of kept releases from peers
 //!    desired = pin, else this host's group release
@@ -16,6 +17,7 @@
 //! unit, which checks the release on its own.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -35,6 +37,10 @@ use crate::{cmd, control, source};
 /// Delay between checks of a running apply unit.
 const POLL: Duration = Duration::from_secs(2);
 
+/// Delay between syncs while no peer is reachable, so a host coming back
+/// online catches up within seconds.
+const OFFLINE_RETRY: Duration = Duration::from_secs(10);
+
 /// Where a request comes from.
 pub enum Origin {
     /// The CLI, through the control socket.
@@ -48,6 +54,8 @@ pub struct Agent {
     store: Store,
     inner: Mutex<Inner>,
     wake: Notify,
+    /// Whether the last sync reached no peer.
+    offline: AtomicBool,
 }
 
 struct Inner {
@@ -69,6 +77,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             phase: Phase::Idle,
         }),
         wake: Notify::new(),
+        offline: AtomicBool::new(false),
     });
 
     let socket = agent.cfg.socket.clone();
@@ -82,6 +91,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 impl Agent {
     pub async fn handle(&self, request: Request, origin: &Origin) -> Answer {
         let is_status = matches!(request, Request::Status);
+        // A peer reaching this host means it is back online: sync now.
+        if matches!(origin, Origin::Peer(_)) && self.offline.swap(false, Ordering::Relaxed) {
+            self.wake.notify_one();
+        }
         let done = match (request, origin) {
             (Request::Status, _) => Ok(()),
             (Request::SetPaused(paused), _) => self.save(|s| s.paused = paused),
@@ -250,7 +263,9 @@ impl Agent {
         }
         let interval = Duration::from_secs(self.cfg.interval);
         loop {
-            self.sync().await;
+            let reached = self.sync().await;
+            let offline = reached == 0 && self.net.others(&self.cfg.host).next().is_some();
+            self.offline.store(offline, Ordering::Relaxed);
             self.fetch_sources().await;
             let checked = self.check().await;
             self.lock().phase = match checked {
@@ -262,15 +277,17 @@ impl Agent {
             if let Err(e) = self.prune() {
                 tracing::warn!("pruning: {e:#}");
             }
+            let delay = if offline { OFFLINE_RETRY } else { interval };
             tokio::select! {
-                () = tokio::time::sleep(interval) => {}
+                () = tokio::time::sleep(delay) => {}
                 () = self.wake.notified() => {}
             }
         }
     }
 
-    /// Takes the newest group releases of every peer.
-    async fn sync(&self) {
+    /// Takes the newest group releases of every peer, returning how many
+    /// peers answered.
+    async fn sync(&self) -> usize {
         let asks = self.net.others(&self.cfg.host).map(|peer| async move {
             match self.net.send(peer, &Request::Releases).await {
                 Ok(Reply::Releases(releases)) => {
@@ -279,12 +296,23 @@ impl Agent {
                             tracing::warn!("release from {peer}: {e:#}");
                         }
                     }
+                    true
                 }
-                Ok(_) => tracing::warn!("{peer}: unexpected reply"),
-                Err(e) => tracing::debug!("{peer}: {e:#}"),
+                Ok(_) => {
+                    tracing::warn!("{peer}: unexpected reply");
+                    false
+                }
+                Err(e) => {
+                    tracing::debug!("{peer}: {e:#}");
+                    false
+                }
             }
         });
-        join_all(asks).await;
+        join_all(asks)
+            .await
+            .into_iter()
+            .filter(|reached| *reached)
+            .count()
     }
 
     /// Fetches the missing sources of kept releases, so this host can apply
