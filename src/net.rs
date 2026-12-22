@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, ensure};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, EndpointId, RelayProtocolVersion, SecretKey};
@@ -27,6 +27,9 @@ const ALPN: &[u8] = b"fleetd/1";
 
 /// Budget of a request, from handshake to reply.
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Budget of reaching a peer, past which it counts as offline.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Budget of a source transfer.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -94,6 +97,7 @@ impl Net {
     /// Sends `request` to the agent of `host`; an [`Offline`] error when it
     /// cannot be reached.
     pub async fn send(&self, host: &str, request: &Request) -> anyhow::Result<Reply> {
+        ensure!(self.peers.contains_key(host), "{host} is not a peer");
         let offline = || anyhow::Error::new(Offline(host.to_owned()));
         let answer = tokio::time::timeout(TIMEOUT, async {
             let (conn, mut send, mut recv) = self.open(host).await.map_err(|e| {
@@ -138,9 +142,14 @@ impl Net {
             .peers
             .get(host)
             .ok_or_else(|| anyhow!("{host} is not a peer"))?;
-        let conn = self.endpoint.connect(id, ALPN).await?;
-        let (send, recv) = conn.open_bi().await?;
-        Ok((conn, send, recv))
+        let connected = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let conn = self.endpoint.connect(id, ALPN).await?;
+            let (send, recv) = conn.open_bi().await?;
+            anyhow::Ok((conn, send, recv))
+        });
+        connected
+            .await
+            .map_err(|_| anyhow!("{host} not reached in time"))?
     }
 
     /// Answers peers' requests until the endpoint closes.
