@@ -47,7 +47,7 @@ enum Command {
     Pin {
         host: String,
         /// Source id from `fleet status`; the local flake by default.
-        #[arg(conflicts_with_all = ["flake", "skip_build"])]
+        #[arg(conflicts_with_all = ["flake", "skip_build", "skip_eval"])]
         source: Option<String>,
         #[command(flatten)]
         local: Local,
@@ -66,10 +66,12 @@ struct Local {
     /// Flake to release.
     #[arg(long, default_value = ".")]
     flake: String,
-    /// Release without building this host's system and evaluating the other
-    /// targets' first.
+    /// Release without building this host's system first.
     #[arg(long)]
     skip_build: bool,
+    /// Release without evaluating the other targets' systems first.
+    #[arg(long)]
+    skip_eval: bool,
 }
 
 #[derive(Args)]
@@ -128,7 +130,7 @@ pub async fn run() -> anyhow::Result<()> {
 /// Signs a release for `target` and hands it to this host's agent.
 ///
 /// Its source is the one matching `source`, or the local flake, checked
-/// first unless `local.skip_build`.
+/// first unless skipped.
 async fn release(
     cfg: &Config,
     target: Target,
@@ -143,9 +145,13 @@ async fn release(
         (hash, None)
     } else {
         let src = source::inspect(&local.flake).await?;
-        if !local.skip_build {
-            check(cfg, &target, &source::flake_ref(&src.path, &src.hash)).await?;
-        }
+        check(
+            cfg,
+            &target,
+            &source::flake_ref(&src.path, &src.hash),
+            local,
+        )
+        .await?;
         (src.hash, Some(src.path))
     };
     let release = Release {
@@ -169,9 +175,17 @@ async fn release(
     Ok(())
 }
 
-/// Builds this host's system from `flake` and evaluates the other hosts
-/// `target` reaches; hosts whose group is unknown are skipped.
-async fn check(cfg: &Config, target: &Target, flake: &str) -> anyhow::Result<()> {
+/// Builds this host's system from `flake`, then evaluates the other hosts
+/// `target` reaches, unless skipped; hosts whose group is unknown are not
+/// evaluated.
+async fn check(cfg: &Config, target: &Target, flake: &str, local: &Local) -> anyhow::Result<()> {
+    if !local.skip_build {
+        eprintln!("building {}", cfg.host);
+        nixos::build(flake, &cfg.host, None).await?;
+    }
+    if local.skip_eval {
+        return Ok(());
+    }
     let targets: Vec<String> = match target {
         Target::Host(host) => vec![host.clone()],
         Target::Group(group) => each(cfg, cfg.hosts(), &Request::Status)
@@ -180,20 +194,21 @@ async fn check(cfg: &Config, target: &Target, flake: &str) -> anyhow::Result<()>
             .filter_map(|(host, status)| match status {
                 Ok(s) => (s.group == *group).then_some(host),
                 Err(e) => {
-                    eprintln!("not checking {host}: {e:#}");
+                    eprintln!("not evaluating {host}: {e:#}");
                     None
                 }
             })
             .collect(),
     };
-    let others: Vec<&String> = targets.iter().filter(|h| **h != cfg.host).collect();
-
-    eprintln!("building {}", cfg.host);
-    nixos::build(flake, &cfg.host, None).await?;
-    if !others.is_empty() {
-        let names: Vec<&str> = others.iter().map(|h| h.as_str()).collect();
-        eprintln!("evaluating {}", names.join(", "));
+    let others: Vec<&str> = targets
+        .iter()
+        .map(String::as_str)
+        .filter(|h| *h != cfg.host)
+        .collect();
+    if others.is_empty() {
+        return Ok(());
     }
+    eprintln!("evaluating {}", others.join(", "));
     let evals = join_all(others.iter().map(|host| nixos::evaluate(flake, host))).await;
     for (host, eval) in others.iter().zip(evals) {
         eval.map_err(|e| e.context(format!("evaluating {host}")))?;

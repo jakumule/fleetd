@@ -30,8 +30,8 @@ $ fleet id                     # endpoint id of this host's agent
   content-addressed, so the unprivileged agents add it to their store, keep it
   with a GC root, and send it to each other as a NAR: every host builds the
   same store path. Before signing, `deploy` and `pin` build this host's system
-  and evaluate the other targets' (`--skip-build` skips both), without writing
-  to the flake: `--no-link --no-update-lock-file`.
+  and evaluate the other targets' (`--skip-build`, `--skip-eval` skip them),
+  without writing to the flake: `--no-link --no-update-lock-file`.
 - Each host follows one group (`default` unless set) and runs its newest
   release, or its pin. Every agent keeps the newest release of every group, so
   a host coming back online catches up from any peer.
