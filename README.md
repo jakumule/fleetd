@@ -66,6 +66,8 @@ services.fleetd = {
 };
 ```
 
-A new host first runs the agent without peers, then `fleet id` gives the
-endpoint id to add to every host's `peers`. See `nix/module.nix` for every
+The `fleet` CLI is not installed unless `installCli` is set: add the package
+to a dev shell instead to use the version a flake pins. A new host first runs
+the agent without peers, then `fleet id` gives the endpoint id to add to every
+host's `peers`. See `nix/module.nix` for every
 option.
