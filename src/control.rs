@@ -11,6 +11,7 @@ use anyhow::anyhow;
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::agent::{Agent, Origin};
+use crate::net::Offline;
 use crate::proto::{self, Answer, Envelope, Reply, Request};
 
 /// Answers the CLI until the listener fails.
@@ -44,11 +45,16 @@ pub async fn serve(path: &Path, agent: Arc<Agent>) -> anyhow::Result<()> {
 /// Relays to `host` the requests about its own state.
 async fn relay(agent: &Agent, host: &str, request: &Request) -> Answer {
     match request {
-        Request::Status | Request::SetPaused(_) | Request::Unpin => agent
-            .net
-            .send(host, request)
-            .await
-            .map_err(|e| format!("{e:#}")),
+        Request::Status | Request::SetPaused(_) | Request::Unpin => {
+            match agent.net.send(host, request).await {
+                Ok(reply) => Ok(reply),
+                // Being offline is a state, but a change it misses failed.
+                Err(e) if e.is::<Offline>() && matches!(request, Request::Status) => {
+                    Ok(Reply::Offline)
+                }
+                Err(e) => Err(format!("{e:#}")),
+            }
+        }
         _ => Err(format!("{request:?} is for this host's agent only")),
     }
 }

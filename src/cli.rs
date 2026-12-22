@@ -96,7 +96,8 @@ pub async fn run() -> anyhow::Result<()> {
             return apply::run(&cfg, &instance).await;
         }
         Command::Id => {
-            let status = status(control::send(&cfg.socket, &cfg.host, Request::Status).await?)?;
+            let reply = control::send(&cfg.socket, &cfg.host, Request::Status).await?;
+            let status = status(reply)?.ok_or_else(|| anyhow!("no status"))?;
             println!("{}", status.endpoint);
             return Ok(());
         }
@@ -192,7 +193,11 @@ async fn check(cfg: &Config, target: &Target, flake: &str, local: &Local) -> any
             .await
             .into_iter()
             .filter_map(|(host, status)| match status {
-                Ok(s) => (s.group == *group).then_some(host),
+                Ok(Some(s)) => (s.group == *group).then_some(host),
+                Ok(None) => {
+                    eprintln!("not evaluating {host}: offline");
+                    None
+                }
                 Err(e) => {
                     eprintln!("not evaluating {host}: {e:#}");
                     None
@@ -228,12 +233,13 @@ impl Hosts {
     }
 }
 
-/// Sends `request` to every host concurrently, through this host's agent.
+/// Sends `request` to every host concurrently, through this host's agent;
+/// `None` for an offline host.
 async fn each(
     cfg: &Config,
     hosts: Vec<String>,
     request: &Request,
-) -> Vec<(String, anyhow::Result<Status>)> {
+) -> Vec<(String, anyhow::Result<Option<Status>>)> {
     let replies = join_all(
         hosts
             .iter()
@@ -243,18 +249,20 @@ async fn each(
     hosts.into_iter().zip(replies).collect()
 }
 
-fn status(reply: Reply) -> anyhow::Result<Status> {
+fn status(reply: Reply) -> anyhow::Result<Option<Status>> {
     match reply {
-        Reply::Status(status) => Ok(*status),
+        Reply::Status(status) => Ok(Some(*status)),
+        Reply::Offline => Ok(None),
         _ => Err(anyhow!("unexpected reply")),
     }
 }
 
-fn print(replies: &[(String, anyhow::Result<Status>)]) {
+fn print(replies: &[(String, anyhow::Result<Option<Status>>)]) {
     let rows: Vec<[String; 6]> = replies
         .iter()
         .map(|(host, reply)| match reply {
-            Ok(s) => row(s),
+            Ok(Some(s)) => row(s),
+            Ok(None) => [host, "", "offline", "", "", ""].map(String::from),
             Err(e) => [
                 host.clone(),
                 String::new(),

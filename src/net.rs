@@ -34,6 +34,18 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 /// Connections handshaking at once; more are dropped.
 const MAX_HANDSHAKES: usize = 32;
 
+/// A peer that could not be reached.
+#[derive(Debug)]
+pub struct Offline(pub String);
+
+impl std::fmt::Display for Offline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is offline", self.0)
+    }
+}
+
+impl std::error::Error for Offline {}
+
 pub struct Net {
     endpoint: Endpoint,
     /// Peers by host name.
@@ -79,10 +91,15 @@ impl Net {
             .filter(move |h| *h != host)
     }
 
-    /// Sends `request` to the agent of `host`.
+    /// Sends `request` to the agent of `host`; an [`Offline`] error when it
+    /// cannot be reached.
     pub async fn send(&self, host: &str, request: &Request) -> anyhow::Result<Reply> {
+        let offline = || anyhow::Error::new(Offline(host.to_owned()));
         let answer = tokio::time::timeout(TIMEOUT, async {
-            let (conn, mut send, mut recv) = self.open(host).await?;
+            let (conn, mut send, mut recv) = self.open(host).await.map_err(|e| {
+                tracing::debug!("{host}: {e:#}");
+                offline()
+            })?;
             proto::write(&mut send, request).await?;
             send.finish()?;
             let answer: Answer = proto::read(&mut recv).await?;
@@ -90,7 +107,7 @@ impl Net {
             anyhow::Ok(answer)
         })
         .await
-        .map_err(|_| anyhow!("{host} did not answer"))??;
+        .map_err(|_| offline())??;
         answer.map_err(anyhow::Error::msg)
     }
 

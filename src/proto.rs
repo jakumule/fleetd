@@ -48,6 +48,8 @@ pub enum Request {
 #[serde(rename_all = "camelCase")]
 pub enum Reply {
     Status(Box<Status>),
+    /// The host a status was asked for could not be reached.
+    Offline,
     Releases(Vec<Signed>),
     /// narHash of a source.
     Source(String),
