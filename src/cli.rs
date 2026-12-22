@@ -41,16 +41,16 @@ enum Command {
     Deploy {
         group: Option<String>,
         #[command(flatten)]
-        flake: Flake,
+        local: Local,
     },
     /// Make a host run a release instead of its group's.
     Pin {
         host: String,
         /// Source id from `fleet status`; the local flake by default.
-        #[arg(conflicts_with = "flake")]
+        #[arg(conflicts_with_all = ["flake", "skip_build"])]
         source: Option<String>,
         #[command(flatten)]
-        flake: Flake,
+        local: Local,
     },
     /// Make a host follow its group again.
     Unpin { host: String },
@@ -60,11 +60,16 @@ enum Command {
     Resume(Hosts),
 }
 
+/// The local flake to release.
 #[derive(Args)]
-struct Flake {
+struct Local {
     /// Flake to release.
     #[arg(long, default_value = ".")]
     flake: String,
+    /// Release without building this host's system and evaluating the other
+    /// targets' first.
+    #[arg(long)]
+    skip_build: bool,
 }
 
 #[derive(Args)]
@@ -97,17 +102,17 @@ pub async fn run() -> anyhow::Result<()> {
             let hosts = if hosts.is_empty() { cfg.hosts() } else { hosts };
             each(&cfg, hosts, &Request::Status).await
         }
-        Command::Deploy { group, flake } => {
+        Command::Deploy { group, local } => {
             let group = group.unwrap_or_else(|| cfg.group.clone());
-            release(&cfg, Target::Group(group), None, &flake.flake).await?;
+            release(&cfg, Target::Group(group), None, &local).await?;
             each(&cfg, cfg.hosts(), &Request::Status).await
         }
         Command::Pin {
             host,
             source,
-            flake,
+            local,
         } => {
-            release(&cfg, Target::Host(host.clone()), source, &flake.flake).await?;
+            release(&cfg, Target::Host(host.clone()), source, &local).await?;
             each(&cfg, vec![host], &Request::Status).await
         }
         Command::Unpin { host } => each(&cfg, vec![host], &Request::Unpin).await,
@@ -122,13 +127,13 @@ pub async fn run() -> anyhow::Result<()> {
 
 /// Signs a release for `target` and hands it to this host's agent.
 ///
-/// Its source is the one matching `source`, or the local flake, built for
-/// this host first as a check.
+/// Its source is the one matching `source`, or the local flake, checked
+/// first unless `local.skip_build`.
 async fn release(
     cfg: &Config,
     target: Target,
     source: Option<String>,
-    flake: &str,
+    local: &Local,
 ) -> anyhow::Result<()> {
     let (hash, path) = if let Some(prefix) = source {
         let reply = control::send(&cfg.socket, &cfg.host, Request::Resolve(prefix)).await?;
@@ -137,15 +142,11 @@ async fn release(
         };
         (hash, None)
     } else {
-        let local = source::inspect(flake).await?;
-        eprintln!("building {} from {}", cfg.host, source::short(&local.hash));
-        nixos::build(
-            &source::flake_ref(&local.path, &local.hash),
-            &cfg.host,
-            None,
-        )
-        .await?;
-        (local.hash, Some(local.path))
+        let src = source::inspect(&local.flake).await?;
+        if !local.skip_build {
+            check(cfg, &target, &source::flake_ref(&src.path, &src.hash)).await?;
+        }
+        (src.hash, Some(src.path))
     };
     let release = Release {
         target,
@@ -165,6 +166,38 @@ async fn release(
         path,
     };
     control::send(&cfg.socket, &cfg.host, publish).await?;
+    Ok(())
+}
+
+/// Builds this host's system from `flake` and evaluates the other hosts
+/// `target` reaches; hosts whose group is unknown are skipped.
+async fn check(cfg: &Config, target: &Target, flake: &str) -> anyhow::Result<()> {
+    let targets: Vec<String> = match target {
+        Target::Host(host) => vec![host.clone()],
+        Target::Group(group) => each(cfg, cfg.hosts(), &Request::Status)
+            .await
+            .into_iter()
+            .filter_map(|(host, status)| match status {
+                Ok(s) => (s.group == *group).then_some(host),
+                Err(e) => {
+                    eprintln!("not checking {host}: {e:#}");
+                    None
+                }
+            })
+            .collect(),
+    };
+    let others: Vec<&String> = targets.iter().filter(|h| **h != cfg.host).collect();
+
+    eprintln!("building {}", cfg.host);
+    nixos::build(flake, &cfg.host, None).await?;
+    if !others.is_empty() {
+        let names: Vec<&str> = others.iter().map(|h| h.as_str()).collect();
+        eprintln!("evaluating {}", names.join(", "));
+    }
+    let evals = join_all(others.iter().map(|host| nixos::evaluate(flake, host))).await;
+    for (host, eval) in others.iter().zip(evals) {
+        eval.map_err(|e| e.context(format!("evaluating {host}")))?;
+    }
     Ok(())
 }
 

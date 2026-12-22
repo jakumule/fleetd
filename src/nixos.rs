@@ -38,10 +38,23 @@ pub async fn build(flake: &str, host: &str, out_link: Option<&Path>) -> anyhow::
         Some(link) => nix.arg("--out-link").arg(link),
         None => nix.arg("--no-link"),
     };
-    nix.arg(format!(
-        "{flake}#nixosConfigurations.{host}.config.system.build.toplevel"
-    ));
+    nix.arg(toplevel(flake, host));
     Ok(cmd::run(&mut nix).await?.into())
+}
+
+/// Evaluates the system of `host` from the flake `flake`, without building it.
+pub async fn evaluate(flake: &str, host: &str) -> anyhow::Result<()> {
+    cmd::run(
+        Command::new("nix")
+            .args(["eval", "--raw", "--no-update-lock-file"])
+            .arg(format!("{}.drvPath", toplevel(flake, host))),
+    )
+    .await?;
+    Ok(())
+}
+
+fn toplevel(flake: &str, host: &str) -> String {
+    format!("{flake}#nixosConfigurations.{host}.config.system.build.toplevel")
 }
 
 /// Activates `system`, keeping it only if `connectivity_check` still answers.
