@@ -3,6 +3,7 @@
 //!
 //! ```text
 //!  fleet deploy/pin ──Publish──> agent ──Offer──> peers (group: all, pin: its host)
+//!  fleet pause/resume/unpin ──Act (this host) | Order (signed)──> agent ──Order──> hosts
 //!
 //!  every `interval` (10s while no peer answers), or when woken by a
 //!  request or by a peer reaching it again:
@@ -31,7 +32,7 @@ use crate::config::Config;
 use crate::narinfo::{self, HashPart, NarInfo};
 use crate::net::Net;
 use crate::proto::{Answer, Reply, Request};
-use crate::release::{Signed, Target, Verified};
+use crate::release::{Action, Order, Signed, Target, Verified};
 use crate::state::{self, Applying, Failure, Outcome, Phase, Saved, Status, Verdict};
 use crate::store::Store;
 use crate::{cache, cmd, control, source};
@@ -42,6 +43,9 @@ const POLL: Duration = Duration::from_secs(2);
 /// Delay between syncs while no peer is reachable, so a host coming back
 /// online catches up within seconds.
 const OFFLINE_RETRY: Duration = Duration::from_secs(10);
+
+/// How long a signed order is valid, in milliseconds.
+const ORDER_TTL: u64 = 10 * 60 * 1000;
 
 /// Peers' store queries running at once; more wait.
 const MAX_QUERIES: usize = 16;
@@ -113,8 +117,8 @@ impl Agent {
         }
         let done = match (request, origin) {
             (Request::Status, _) => Ok(()),
-            (Request::SetPaused(paused), _) => self.save(|s| s.paused = paused),
-            (Request::Unpin, _) => self.save(|s| s.pin = None),
+            (Request::Act(action), Origin::Local) => self.act(action),
+            (Request::Order(signed), _) => self.order(signed).await,
             (Request::Publish { release, path }, Origin::Local) => {
                 self.publish(release, path).await
             }
@@ -245,20 +249,23 @@ impl Agent {
 
     /// Keeps `release` if it is the newest for its group, or for this host.
     fn accept(&self, release: Verified) -> anyhow::Result<()> {
-        let seq = release.release.seq;
-        let newer = |kept: Option<&Verified>| kept.is_none_or(|k| k.release.seq < seq);
-        self.save(|saved| match release.release.target.clone() {
-            Target::Group(group) => {
-                if newer(saved.groups.get(&group)) {
-                    saved.groups.insert(group, release);
-                }
-            }
-            Target::Host(host) => {
-                if host == self.cfg.host && newer(saved.pin.as_ref()) {
-                    saved.pin = Some(release);
-                }
-            }
-        })
+        self.save(|saved| saved.keep(release, &self.cfg.host))
+    }
+
+    /// Takes an order from this host's CLI.
+    fn act(&self, action: Action) -> anyhow::Result<()> {
+        self.save(|s| s.order(action, state::millis().max(s.ordered + 1)))
+    }
+
+    /// Takes a signed order if it is for this host.
+    async fn order(&self, signed: Signed) -> anyhow::Result<()> {
+        let order: Order = signed.open(&self.cfg.allowed_signers).await?;
+        let host = &self.cfg.host;
+        ensure!(order.hosts.contains(host), "order not for {host}");
+        // A host with new state, or a newer order lost, takes no replay.
+        let expired = order.seq.saturating_add(ORDER_TTL) < state::millis();
+        ensure!(!expired, "order signed over {}s ago", ORDER_TTL / 1000);
+        self.save(|s| s.order(order.action, order.seq))
     }
 
     /// Full narHash of the source matching `prefix` of a signed release, kept
@@ -454,7 +461,10 @@ impl Agent {
             release,
         };
         self.store.put_release(&applying.release)?;
-        self.save(|s| s.applying = Some(applying.clone()))?;
+        self.save(|s| {
+            s.applying = Some(applying.clone());
+            Ok(())
+        })?;
         tracing::info!("applying {}", applying.instance);
         let started = cmd::run(Command::new("systemctl").args([
             "start",
@@ -464,7 +474,10 @@ impl Agent {
         ]))
         .await;
         if let Err(e) = started {
-            self.save(|s| s.applying = None)?;
+            self.save(|s| {
+                s.applying = None;
+                Ok(())
+            })?;
             return Err(e);
         }
         self.finish(&applying).await
@@ -516,6 +529,7 @@ impl Agent {
                     });
                 }
             }
+            Ok(())
         })
     }
 
@@ -555,9 +569,10 @@ impl Agent {
         self.store.prune(&keep, applying.as_deref())
     }
 
-    fn save(&self, update: impl FnOnce(&mut Saved)) -> anyhow::Result<()> {
+    /// Applies `update` and persists the state, unless `update` fails.
+    fn save(&self, update: impl FnOnce(&mut Saved) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut inner = self.lock();
-        update(&mut inner.saved);
+        update(&mut inner.saved)?;
         inner.saved.save(&self.store.state())
     }
 

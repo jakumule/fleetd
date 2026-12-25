@@ -57,8 +57,8 @@ in {
       default = lib.head cfg.allowedSigners;
       defaultText = lib.literalExpression "lib.head allowedSigners";
       description = ''
-        Public key `fleet deploy` and `fleet pin` sign with, through
-        `$FLEET_SIGN_PROGRAM` (`ssh-keygen` by default).
+        Public key the CLI signs releases and orders to other hosts with,
+        through `$FLEET_SIGN_PROGRAM` (`ssh-keygen` by default).
       '';
     };
     peers = lib.mkOption {
@@ -66,14 +66,17 @@ in {
       default = {};
       description = ''
         Endpoint ids of the agents by host name, as printed by `fleet id`.
-        Peers can read the state of this host, pause and unpin it, and relay
-        releases; only signed releases are applied.
+        Peers can read the state of this host and relay releases and orders;
+        only signed ones are taken.
       '';
     };
     users = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [];
-      description = "Users allowed to use the `fleet` CLI, which steers every peer.";
+      description = ''
+        Users allowed to use the `fleet` CLI: they read every peer's state
+        and steer this host; steering others takes the signing key.
+      '';
     };
     mode = lib.mkOption {
       type = lib.types.enum ["switch" "boot"];

@@ -44,8 +44,11 @@ $ fleet id                     # endpoint id of this host's agent, then its nix-
   `switch` or `boot`.
 - Agents talk over [iroh](https://www.iroh.computer/), found through n0's
   discovery and relays, and only accept the endpoint ids in `peers`. A peer can
-  pause or unpin a host, or keep it on an older signed release, but never make
-  it run anything unsigned.
+  keep a host on an older signed release, but never make it run anything
+  unsigned. Pausing, resuming or unpinning other hosts takes an order signed
+  like a release, in the `fleetd-order` namespace. A host refuses orders
+  signed over 10 minutes ago or older than the last it took, and pins older
+  than its last unpin.
 - With `cache.enable`, hosts also share their stores. The agent serves the
   nix-daemon a binary cache on `127.0.0.1`, open to root only, which asks
   every online peer for a path and streams its NAR from the first one that

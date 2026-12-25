@@ -5,9 +5,10 @@ use std::fmt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
-use crate::release::{Release, Target, Verified};
+use crate::release::{Action, Release, Target, Verified};
 use crate::store::write_atomic;
 
 /// State surviving agent restarts.
@@ -24,6 +25,10 @@ pub struct Saved {
     pub failure: Option<Failure>,
     /// Release handed to the apply unit, whose outcome is not read yet.
     pub applying: Option<Applying>,
+    /// seq of the newest order taken: older ones are replays.
+    pub ordered: u64,
+    /// seq of the last unpin: older pins are replays.
+    pub unpinned: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +127,44 @@ impl Saved {
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         write_atomic(path, &serde_json::to_vec_pretty(self)?, 0o600)
+    }
+
+    /// Keeps `release` if it is the newest for its group, or the pin of
+    /// `host`; refuses an older pin of `host`, or one older than its unpin.
+    pub fn keep(&mut self, release: Verified, host: &str) -> anyhow::Result<()> {
+        let seq = release.release.seq;
+        let newer = |kept: Option<&Verified>| kept.is_none_or(|k| k.release.seq < seq);
+        match release.release.target.clone() {
+            Target::Group(group) => {
+                if newer(self.groups.get(&group)) {
+                    self.groups.insert(group, release);
+                }
+            }
+            Target::Host(target) if target == host => {
+                ensure!(
+                    seq > self.unpinned && newer(self.pin.as_ref()),
+                    "a newer pin or unpin was taken"
+                );
+                self.pin = Some(release);
+            }
+            Target::Host(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Takes `action`, ordered at `seq`, unless a newer order was taken.
+    pub fn order(&mut self, action: Action, seq: u64) -> anyhow::Result<()> {
+        ensure!(seq > self.ordered, "a newer order was taken");
+        self.ordered = seq;
+        match action {
+            Action::Pause => self.paused = true,
+            Action::Resume => self.paused = false,
+            Action::Unpin => {
+                self.pin.take_if(|pin| pin.release.seq < seq);
+                self.unpinned = self.unpinned.max(seq);
+            }
+        }
+        Ok(())
     }
 
     /// The release this host should run.
@@ -385,6 +428,29 @@ mod tests {
             let got = saved.due("default", 1000, 300).map(|v| v.release.seq);
             assert_eq!(got, due, "{saved:?}");
         }
+    }
+
+    #[test]
+    fn replays_are_refused() {
+        let pin = |seq| Verified {
+            release: Release {
+                target: Target::Host("h".into()),
+                ..release(seq)
+            },
+            ..verified(seq)
+        };
+        let mut saved = Saved::default();
+        saved.keep(pin(2), "h").unwrap();
+        saved.order(Action::Pause, 3).unwrap();
+        saved.order(Action::Unpin, 4).unwrap();
+        assert!(saved.order(Action::Resume, 3).is_err());
+        assert!(saved.paused);
+        assert!(saved.keep(pin(2), "h").is_err());
+        assert!(saved.pin.is_none());
+        saved.keep(pin(6), "h").unwrap();
+        // An unpin signed before the pin leaves it.
+        saved.order(Action::Unpin, 5).unwrap();
+        assert_eq!(saved.pin.map(|v| v.release.seq), Some(6));
     }
 
     #[test]

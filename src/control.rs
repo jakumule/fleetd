@@ -45,7 +45,7 @@ pub async fn serve(path: &Path, agent: Arc<Agent>) -> anyhow::Result<()> {
 /// Relays to `host` the requests about its own state.
 async fn relay(agent: &Agent, host: &str, request: &Request) -> Answer {
     match request {
-        Request::Status | Request::SetPaused(_) | Request::Unpin => {
+        Request::Status | Request::Order(_) => {
             match agent.net.send(host, request).await {
                 Ok(reply) => Ok(reply),
                 // Being offline is a state, but a change it misses failed.

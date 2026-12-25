@@ -24,7 +24,7 @@ pub struct Config {
     pub apply_dir: PathBuf,
     /// `ssh-keygen` allowed signers file for releases.
     pub allowed_signers: PathBuf,
-    /// Public key the CLI signs releases with.
+    /// Public key the CLI signs releases and orders with.
     pub signing_key: String,
     pub mode: Mode,
     /// Host that must answer a ping before and after activation.

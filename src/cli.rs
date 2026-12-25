@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::proto::{Reply, Request};
-use crate::release::{Release, Signed, Target};
+use crate::release::{Action, Order, Payload, Release, Signed, Target};
 use crate::state::{self, Phase, State, Status};
 use crate::{agent, apply, control, nixos, source};
 
@@ -125,9 +125,9 @@ pub async fn run() -> anyhow::Result<()> {
             release(&cfg, Target::Host(host.clone()), source, &local).await?;
             each(&cfg, vec![host], &Request::Status).await
         }
-        Command::Unpin { host } => each(&cfg, vec![host], &Request::Unpin).await,
-        Command::Pause(hosts) => each(&cfg, hosts.select(&cfg), &Request::SetPaused(true)).await,
-        Command::Resume(hosts) => each(&cfg, hosts.select(&cfg), &Request::SetPaused(false)).await,
+        Command::Unpin { host } => order(&cfg, vec![host], Action::Unpin).await?,
+        Command::Pause(hosts) => order(&cfg, hosts.select(&cfg), Action::Pause).await?,
+        Command::Resume(hosts) => order(&cfg, hosts.select(&cfg), Action::Resume).await?,
     };
     print(&replies);
     let failed = replies.iter().filter(|(_, r)| r.is_err()).count();
@@ -173,14 +173,37 @@ async fn release(
         release.id(),
         source::short(&release.source)
     );
-    let program = std::env::var("FLEET_SIGN_PROGRAM").unwrap_or_else(|_| "ssh-keygen".into());
-    let signed = Signed::sign(&release, &cfg.signing_key, &program).await?;
     let publish = Request::Publish {
-        release: signed,
+        release: sign(cfg, &release).await?,
         path,
     };
     control::send(&cfg.socket, &cfg.host, publish).await?;
     Ok(())
+}
+
+/// Has `hosts` take `action`, with a signed order unless only this host is.
+async fn order(
+    cfg: &Config,
+    hosts: Vec<String>,
+    action: Action,
+) -> anyhow::Result<Vec<(String, anyhow::Result<Option<Status>>)>> {
+    let request = if matches!(hosts.as_slice(), [host] if *host == cfg.host) {
+        Request::Act(action)
+    } else {
+        let order = Order {
+            hosts: hosts.clone(),
+            seq: state::millis(),
+            action,
+        };
+        eprintln!("signing the order");
+        Request::Order(sign(cfg, &order).await?)
+    };
+    Ok(each(cfg, hosts, &request).await)
+}
+
+async fn sign(cfg: &Config, payload: &impl Payload) -> anyhow::Result<Signed> {
+    let program = std::env::var("FLEET_SIGN_PROGRAM").unwrap_or_else(|_| "ssh-keygen".into());
+    Signed::sign(payload, &cfg.signing_key, &program).await
 }
 
 /// Builds this host's system from `flake`, then evaluates the other hosts

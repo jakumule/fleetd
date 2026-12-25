@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::narinfo::{HashPart, NarInfo};
-use crate::release::Signed;
+use crate::release::{Action, Signed};
 use crate::state::Status;
 
 /// Far above any legitimate message: bounds what a peer makes us allocate.
@@ -25,9 +25,10 @@ const MAX_BLOB: u64 = 1 << 30;
 #[serde(rename_all = "camelCase")]
 pub enum Request {
     Status,
-    SetPaused(bool),
-    /// Back to the host's group.
-    Unpin,
+    /// From the CLI: an order for this host, unsigned.
+    Act(Action),
+    /// An order, signed: from the CLI, or relayed by a peer.
+    Order(Signed),
     /// From the CLI: store a release and send it to its targets. `path` is
     /// the source in the local store, or `None` if the agent has it.
     Publish {
