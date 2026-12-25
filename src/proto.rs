@@ -34,14 +34,16 @@ pub enum Request {
         release: Signed,
         path: Option<PathBuf>,
     },
-    /// From the CLI: full narHash of a source short form, fetched from
-    /// peers if needed.
+    /// From the CLI: full narHash of a source short form, from a signed
+    /// release kept by this host or a peer, fetched if needed.
     Resolve(String),
     /// From a peer: a release it published or relays.
     Offer(Signed),
     /// From a peer: the newest release of every group.
     Releases,
-    /// From a peer: a source by short form, sent as a blob.
+    /// From a peer: the kept releases whose source matches a short form.
+    Release(String),
+    /// From a peer: a source by narHash, sent as a blob.
     Source(String),
     /// From a peer: info on a store path of this host, with its signatures.
     NarInfo(HashPart),
@@ -60,7 +62,7 @@ pub enum Reply {
     Source(String),
     /// Info on a store path, if this host has it in a form Nix accepts.
     NarInfo(Option<NarInfo>),
-    /// The NAR of a store path follows.
+    /// The NAR of a source or store path follows.
     Nar,
 }
 

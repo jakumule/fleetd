@@ -148,17 +148,16 @@ impl Net {
         Ok((answer.map_err(anyhow::Error::msg)?, blob))
     }
 
-    /// Fetches the source matching `prefix` from `host` into `nar`,
-    /// returning the narHash `host` claims for it.
-    pub async fn fetch(&self, host: &str, prefix: &str, nar: &Path) -> anyhow::Result<String> {
-        let request = Request::Source(prefix.to_owned());
-        let (Reply::Source(hash), mut blob) = self.exchange(host, &request).await? else {
+    /// Fetches the NAR of the source `hash` from `host` into `nar`.
+    pub async fn fetch(&self, host: &str, hash: &str, nar: &Path) -> anyhow::Result<()> {
+        let request = Request::Source(hash.to_owned());
+        let (Reply::Nar, mut blob) = self.exchange(host, &request).await? else {
             anyhow::bail!("unexpected reply");
         };
         tokio::time::timeout(TRANSFER_TIMEOUT, proto::read_blob(&mut blob, nar))
             .await
             .map_err(|_| anyhow!("{host} did not send the source in time"))??;
-        Ok(hash)
+        Ok(())
     }
 
     async fn open(&self, host: &str) -> anyhow::Result<(Connection, SendStream, RecvStream)> {
@@ -210,14 +209,8 @@ impl Net {
                     // Blobs have no total budget, only a stall timeout: a
                     // store path can take long to send.
                     match request {
-                        Request::Source(prefix) => {
-                            let blob = agent.source(&prefix).map(|(h, p)| (Reply::Source(h), p));
-                            send_blob(&mut send, blob).await?;
-                        }
-                        Request::Nar(hash) => {
-                            let blob = agent.nar(&hash).await.map(|p| (Reply::Nar, p));
-                            send_blob(&mut send, blob).await?;
-                        }
+                        Request::Source(hash) => send_blob(&mut send, agent.source(&hash)).await?,
+                        Request::Nar(hash) => send_blob(&mut send, agent.nar(&hash).await).await?,
                         request => {
                             let origin = Origin::Peer(host);
                             proto::write(&mut send, &agent.handle(request, &origin).await).await?;
@@ -236,14 +229,11 @@ impl Net {
     }
 }
 
-/// Answers a blob request: its reply, then the NAR of the store path `path`.
-async fn send_blob(
-    send: &mut SendStream,
-    blob: anyhow::Result<(Reply, PathBuf)>,
-) -> anyhow::Result<()> {
-    match blob {
-        Ok((reply, path)) => {
-            proto::write(send, &Answer::Ok(reply)).await?;
+/// Answers a blob request: `Nar`, then the NAR of the store path `path`.
+async fn send_blob(send: &mut SendStream, path: anyhow::Result<PathBuf>) -> anyhow::Result<()> {
+    match path {
+        Ok(path) => {
+            proto::write(send, &Answer::Ok(Reply::Nar)).await?;
             narinfo::dump(&path, send, STALL_TIMEOUT).await
         }
         Err(e) => proto::write(send, &Answer::Err(format!("{e:#}"))).await,

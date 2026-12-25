@@ -107,17 +107,6 @@ impl Store {
         source::root(path, &self.root(hash)).await
     }
 
-    /// The one kept source matching `prefix`: its narHash and store path.
-    pub fn find_source(&self, prefix: &str) -> anyhow::Result<Option<(String, PathBuf)>> {
-        let mut found = self
-            .sources()?
-            .filter(|h| source::matches(h, prefix))
-            .filter_map(|h| Some((h.clone(), self.source(&h)?)));
-        let first = found.next();
-        ensure!(found.next().is_none(), "{prefix} matches several sources");
-        Ok(first)
-    }
-
     /// Removes the sources not in `keep` and older than [`GRACE`], and the
     /// releases other than `keep_release`.
     pub fn prune(&self, keep: &[&str], keep_release: Option<&str>) -> anyhow::Result<()> {

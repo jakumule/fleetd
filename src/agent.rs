@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{anyhow, ensure};
+use anyhow::{anyhow, bail, ensure};
 use futures::future::join_all;
 use tokio::process::Command;
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
@@ -31,7 +31,7 @@ use crate::config::Config;
 use crate::narinfo::{self, HashPart, NarInfo};
 use crate::net::Net;
 use crate::proto::{Answer, Reply, Request};
-use crate::release::{Release, Signed, Target, Verified};
+use crate::release::{Signed, Target, Verified};
 use crate::state::{self, Applying, Failure, Outcome, Phase, Saved, Status, Verdict};
 use crate::store::Store;
 use crate::{cache, cmd, control, source};
@@ -126,6 +126,10 @@ impl Agent {
                 self.offer(signed).await
             }
             (Request::Releases, Origin::Peer(_)) => return Ok(Reply::Releases(self.releases())),
+            (Request::Release(prefix), Origin::Peer(_)) => {
+                let found = self.matching(&prefix).into_iter().map(|v| v.signed);
+                return Ok(Reply::Releases(found.collect()));
+            }
             (Request::NarInfo(hash), Origin::Peer(_)) => {
                 return self.nar_info(&hash).await.map(Reply::NarInfo).map_err(text);
             }
@@ -155,11 +159,12 @@ impl Agent {
         }
     }
 
-    /// The source matching `prefix`, to send to a peer.
-    pub fn source(&self, prefix: &str) -> anyhow::Result<(String, PathBuf)> {
+    /// Store path of the kept source `hash`, to send to a peer.
+    pub fn source(&self, hash: &str) -> anyhow::Result<PathBuf> {
+        ensure!(source::is_nar_hash(hash), "unexpected source {hash:?}");
         self.store
-            .find_source(prefix)?
-            .ok_or_else(|| anyhow!("no source {prefix}"))
+            .source(hash)
+            .ok_or_else(|| anyhow!("no source {}", source::short(hash)))
     }
 
     /// This host's store path `hash`, to send to a peer.
@@ -256,39 +261,89 @@ impl Agent {
         })
     }
 
-    /// Full narHash of the source matching `prefix`, fetched if needed.
+    /// Full narHash of the source matching `prefix` of a signed release, kept
+    /// by this host or a peer, fetched if needed.
     async fn resolve(&self, prefix: &str) -> anyhow::Result<String> {
-        match self.store.find_source(prefix)? {
-            Some((hash, _)) => Ok(hash),
-            None => self.fetch(prefix, None).await,
+        let kept = source::unique(self.matching(prefix), |v| &v.release.source, prefix)?;
+        let (hash, from) = if let Some(kept) = kept {
+            (kept.release.source, None)
+        } else {
+            let (hash, peer) = self.ask_release(prefix).await?;
+            (hash, Some(peer))
+        };
+        if self.store.source(&hash).is_none() {
+            self.fetch(&hash, from).await?;
         }
+        Ok(hash)
     }
 
-    /// Fetches the source matching `prefix` from the first peer that has it,
-    /// trying `first` before the others.
-    async fn fetch(&self, prefix: &str, first: Option<&str>) -> anyhow::Result<String> {
+    /// Kept releases whose source matches `prefix`.
+    fn matching(&self, prefix: &str) -> Vec<Verified> {
+        let mut kept = self.kept();
+        kept.retain(|v| source::matches(&v.release.source, prefix));
+        kept
+    }
+
+    /// The source matching `prefix` of the releases the peers keep, and a
+    /// peer keeping it.
+    async fn ask_release(&self, prefix: &str) -> anyhow::Result<(String, &str)> {
+        let asks = self.net.others(&self.cfg.host).map(|peer| async move {
+            let sources = self.releases_of(peer, prefix).await.unwrap_or_else(|e| {
+                tracing::debug!("releases {prefix} from {peer}: {e:#}");
+                Vec::new()
+            });
+            sources.into_iter().map(move |s| (s, peer))
+        });
+        let found: Vec<_> = join_all(asks).await.into_iter().flatten().collect();
+        source::unique(found, |(s, _)| s, prefix)?
+            .ok_or_else(|| anyhow!("no signed release has source {prefix}"))
+    }
+
+    /// The sources matching `prefix` of the releases `peer` keeps, checked.
+    async fn releases_of(&self, peer: &str, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let request = Request::Release(prefix.to_owned());
+        let Reply::Releases(releases) = self.net.send(peer, &request).await? else {
+            bail!("unexpected reply");
+        };
+        let mut sources = Vec::new();
+        for signed in releases {
+            let source = signed
+                .verify(&self.cfg.allowed_signers)
+                .await?
+                .release
+                .source;
+            ensure!(
+                source::matches(&source, prefix),
+                "sent {source} for {prefix}"
+            );
+            sources.push(source);
+        }
+        Ok(sources)
+    }
+
+    /// Fetches the source `hash` from the first peer that has it, trying
+    /// `first` before the others.
+    async fn fetch(&self, hash: &str, first: Option<&str>) -> anyhow::Result<()> {
         let mut peers: Vec<&str> = self.net.others(&self.cfg.host).collect();
         peers.sort_by_key(|p| Some(*p) != first);
         for peer in peers {
             let tmp = self.store.tmp();
             let nar = tmp.with_extension("nar");
             let fetched = async {
-                let hash = self.net.fetch(peer, prefix, &nar).await?;
-                ensure!(source::matches(&hash, prefix), "sent {hash} for {prefix}");
+                self.net.fetch(peer, hash, &nar).await?;
                 let actual = source::hash_nar(&nar).await?;
                 ensure!(actual == hash, "sent {actual} as {hash}");
                 let path = source::import(&nar, &tmp).await?;
-                self.store.add_source(&path, &hash).await?;
-                Ok(hash)
+                self.store.add_source(&path, hash).await
             };
             let fetched = fetched.await;
             let _ = std::fs::remove_file(&nar);
             match fetched {
-                Ok(hash) => return Ok(hash),
-                Err(e) => tracing::debug!("source {prefix} from {peer}: {e:#}"),
+                Ok(()) => return Ok(()),
+                Err(e) => tracing::debug!("source {hash} from {peer}: {e:#}"),
             }
         }
-        Err(anyhow!("no host sent source {prefix}"))
+        Err(anyhow!("no host sent source {}", source::short(hash)))
     }
 
     /// Newest release of every group.
@@ -364,12 +419,12 @@ impl Agent {
     /// Fetches the missing sources of kept releases, so this host can apply
     /// them and serve them to peers, the desired one first.
     async fn fetch_sources(&self) {
-        for release in self.kept() {
+        for Verified { release, .. } in self.kept() {
             let hash = &release.source;
             if self.store.source(hash).is_some() {
                 continue;
             }
-            if let Err(e) = self.fetch(source::digest(hash), Some(&release.from)).await {
+            if let Err(e) = self.fetch(hash, Some(&release.from)).await {
                 tracing::info!("{e:#}");
             }
         }
@@ -472,7 +527,7 @@ impl Agent {
     }
 
     /// Releases whose sources are kept, the desired one first.
-    fn kept(&self) -> Vec<Release> {
+    fn kept(&self) -> Vec<Verified> {
         let inner = self.lock();
         let saved = &inner.saved;
         let applying = saved.applying.as_ref().map(|a| &a.release);
@@ -484,13 +539,13 @@ impl Agent {
             .chain(&saved.running)
             .chain(&saved.previous)
             .chain(applying)
-            .map(|v| v.release.clone())
+            .cloned()
             .collect()
     }
 
     fn prune(&self) -> anyhow::Result<()> {
         let kept = self.kept();
-        let keep: Vec<&str> = kept.iter().map(|r| r.source.as_str()).collect();
+        let keep: Vec<&str> = kept.iter().map(|v| v.release.source.as_str()).collect();
         let applying = self
             .lock()
             .saved

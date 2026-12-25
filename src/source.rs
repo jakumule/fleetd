@@ -72,6 +72,24 @@ pub fn matches(hash: &str, prefix: &str) -> bool {
     digest(hash).starts_with(prefix)
 }
 
+/// The first of `items` whose source `hash` matches `prefix`, refusing
+/// several sources.
+pub fn unique<T>(
+    items: Vec<T>,
+    hash: impl Fn(&T) -> &String,
+    prefix: &str,
+) -> anyhow::Result<Option<T>> {
+    let mut items = items.into_iter();
+    let Some(first) = items.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        items.all(|i| hash(&i) == hash(&first)),
+        "{prefix} matches several sources"
+    );
+    Ok(Some(first))
+}
+
 /// Whether `hash` is an SRI sha256 hash, safe in paths and flake references.
 pub fn is_nar_hash(hash: &str) -> bool {
     hash.strip_prefix("sha256-").is_some_and(|digest| {
