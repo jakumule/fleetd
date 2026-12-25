@@ -17,7 +17,7 @@ $ fleet pin ramiel N1wLQvoX    # or a source from `fleet status`, e.g. to roll b
 $ fleet unpin ramiel           # back to its group
 $ fleet pause sachiel          # this host when omitted, every one with --all
 $ fleet resume --all
-$ fleet id                     # endpoint id of this host's agent
+$ fleet id                     # endpoint id of this host's agent, then its nix-daemon's key
 ```
 
 ## Design
@@ -46,6 +46,14 @@ $ fleet id                     # endpoint id of this host's agent
   discovery and relays, and only accept the endpoint ids in `peers`. A peer can
   pause or unpin a host, or keep it on an older signed release, but never make
   it run anything unsigned.
+- With `cache.enable`, hosts also share their stores. The agent serves the
+  nix-daemon a binary cache on `127.0.0.1`, open to root only, which asks
+  every online peer for a path and streams its NAR from the first one that
+  has it signed. The agents only relay signatures: Nix signs every path built
+  on a host with a key only root reads, and keeps those of the caches it
+  substituted from. Every path of the store is shared, as with any binary
+  cache, and each key in `cache.keys` is trusted for any path: root, or a Nix
+  trusted user, on one host has root on every host trusting its key.
 - The CLI talks to its host's agent over `/run/fleetd/control.sock`, which
   relays requests for other hosts. Its directory is restricted to `users`,
   which takes effect from their next login.
@@ -59,6 +67,10 @@ services.fleetd = {
   allowedSigners = ["ssh-ed25519 AAAA..."];
   connectivityCheck = "1.1.1.1";
   users = ["me"];
+  cache.enable = true;  # substitute from the peers' stores
+  cache.keys = {
+    lilith = "fleetd-lilith:mc+OlQ5c...";  # second line of `fleet id`
+  };
   peers = {
     lilith = "1403b682...";  # `fleet id` on each host
     ramiel = "2f901b13...";
@@ -66,8 +78,10 @@ services.fleetd = {
 };
 ```
 
-The module only runs the agent and the apply unit: get the `fleet` CLI from the
-package, e.g. in a dev shell to use the version a flake pins. A new host first runs
-the agent without peers, then `fleet id` gives the endpoint id to add to every
-host's `peers`. See `nix/module.nix` for every
-option.
+The module runs the agent and the apply unit, and with `cache.enable` sets up
+the nix-daemon's key and substituter: get the `fleet` CLI from the package,
+e.g. in a dev shell to use the version a flake pins. A new host first runs the
+agent without peers, then `fleet id` gives the endpoint id to add to every
+host's `peers`, and with `cache.enable` its nix-daemon's key for `cache.keys`.
+Paths built before the key existed stay unsigned, so peers skip them. See
+`nix/module.nix` for every option.

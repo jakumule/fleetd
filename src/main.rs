@@ -12,15 +12,18 @@
 //! - `agent`, `state`, `store`: keeping releases and picking the one to apply.
 //! - `apply`, `nixos`: the root side, building and activating a release.
 //! - `proto`, `control`, `net`: how requests reach an agent, locally or from peers.
+//! - `narinfo`, `cache`: sharing store paths with peers, as a binary cache.
 //! - `config`: settings written by the NixOS module.
 //! - `cmd`: running external tools.
 
 mod agent;
 mod apply;
+mod cache;
 mod cli;
 mod cmd;
 mod config;
 mod control;
+mod narinfo;
 mod net;
 mod nixos;
 mod proto;

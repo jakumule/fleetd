@@ -1,4 +1,5 @@
-# Runs the unprivileged fleetd agent and the root apply unit it starts.
+# Runs the unprivileged fleetd agent and the root apply unit it starts, and
+# with the cache, sets up the nix-daemon's signing key and substituter.
 self: {
   config,
   lib,
@@ -12,13 +13,27 @@ self: {
     lib.concatMapStrings (key: "fleetd ${key}\n") cfg.allowedSigners
   );
 
-  settings = (pkgs.formats.json {}).generate "fleetd.json" {
-    host = config.networking.hostName;
-    inherit (cfg) group peers signingKey mode connectivityCheck interval retry;
-    inherit allowedSigners;
-    socket = "/run/fleetd/control.sock";
-    stateDir = "/var/lib/fleetd";
-    applyDir = "/var/lib/fleetd-apply";
+  settings =
+    (pkgs.formats.json {}).generate "fleetd.json" {
+      host = config.networking.hostName;
+      inherit (cfg) group peers signingKey mode connectivityCheck interval retry;
+      inherit allowedSigners;
+      socket = "/run/fleetd/control.sock";
+      stateDir = "/var/lib/fleetd";
+      applyDir = "/var/lib/fleetd-apply";
+    }
+    // lib.optionalAttrs cfg.cache.enable {
+      cache = {
+        inherit (cfg.cache) port;
+        publicKeyFile = cacheKey.public;
+      };
+    };
+
+  # The nix-daemon signs the paths it builds with it.
+  cacheKey = {
+    dir = "/var/lib/fleetd-cache-key";
+    secret = "${cacheKey.dir}/secret";
+    public = "${cacheKey.dir}/public";
   };
 in {
   options.services.fleetd = {
@@ -79,6 +94,31 @@ in {
       default = 300;
       description = "Seconds before a failed release is applied again.";
     };
+    cache = {
+      enable = lib.mkEnableOption ''
+        sharing the store with peers: each one can fetch any path of this
+        host's store, and this host substitutes from theirs through a binary
+        cache the agent serves on localhost. Adds that cache to
+        `nix.settings`, has Nix sign every path built on this host with a key
+        generated on activation (added to the `secret-key-files` list),
+        trusts `keys`, and turns on `nix.settings.fallback`
+      '';
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 5490;
+        description = "Port of the binary cache on 127.0.0.1.";
+      };
+      keys = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.strMatching "[^:[:space:]]+:[A-Za-z0-9+/]+=*");
+        default = {};
+        description = ''
+          Public keys of the peers' nix-daemons by host name, as printed by
+          `fleet id`; this host's own entry is ignored, so every host can share
+          one set. A key is trusted for any store path, so root, or a Nix
+          trusted user, on its host has root on this one.
+        '';
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -102,6 +142,37 @@ in {
         }
       });
     '';
+
+    nix.settings = lib.mkIf cfg.cache.enable {
+      extra-substituters = ["http://127.0.0.1:${toString cfg.cache.port}"];
+      extra-trusted-public-keys = lib.attrValues (
+        lib.removeAttrs cfg.cache.keys [config.networking.hostName]
+      );
+      secret-key-files = [cacheKey.secret];
+      # Build instead when a peer goes offline mid-download.
+      fallback = lib.mkDefault true;
+    };
+
+    # Before any unit starts or restarts: Nix fails every build while a file
+    # in secret-key-files is missing. Both files are complete once the secret is.
+    system.activationScripts.fleetd-cache-key = lib.mkIf cfg.cache.enable {
+      deps = ["specialfs"];
+      text = ''
+        if [ ! -e ${cacheKey.secret} ]; then
+          mkdir -p ${cacheKey.dir}
+          # A leftover of an interrupted run would keep its mode.
+          rm -f ${cacheKey.dir}/secret.tmp ${cacheKey.dir}/public.tmp
+          (
+            umask 077
+            ${config.nix.package}/bin/nix-store --generate-binary-cache-key \
+              fleetd-${config.networking.hostName} ${cacheKey.dir}/secret.tmp ${cacheKey.dir}/public.tmp
+          )
+          chmod 644 ${cacheKey.dir}/public.tmp
+          mv ${cacheKey.dir}/public.tmp ${cacheKey.public}
+          mv ${cacheKey.dir}/secret.tmp ${cacheKey.secret}
+        fi
+      '';
+    };
 
     systemd.services.fleetd = {
       description = "fleetd agent";

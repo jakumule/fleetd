@@ -6,14 +6,12 @@
 //! every host ends up with the same store path.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use serde::Deserialize;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::cmd;
+use crate::{cmd, narinfo};
 
 /// A flake source in the local store.
 pub struct Source {
@@ -112,19 +110,7 @@ pub async fn store_path(hash: &str) -> anyhow::Result<PathBuf> {
 
 /// narHash of the store path `path`.
 pub async fn hash(path: &Path) -> anyhow::Result<String> {
-    let out = cmd::run(Command::new("nix").args(["path-info", "--json"]).arg(path)).await?;
-    nar_hash(&out).context("no narHash in nix path-info")
-}
-
-/// narHash in `nix path-info --json` output: a list of infos for Lix, a map
-/// by path for `CppNix`.
-fn nar_hash(json: &str) -> Option<String> {
-    let info = match serde_json::from_str(json).ok()? {
-        serde_json::Value::Array(infos) => infos.into_iter().next(),
-        serde_json::Value::Object(infos) => infos.into_iter().next().map(|(_, info)| info),
-        _ => None,
-    }?;
-    Some(info["narHash"].as_str()?.to_owned())
+    Ok(narinfo::query(path).await?.nar_hash)
 }
 
 /// narHash of the NAR file `nar`: the sha256 of its bytes.
@@ -135,23 +121,6 @@ pub async fn hash_nar(nar: &Path) -> anyhow::Result<String> {
             .arg(nar),
     )
     .await
-}
-
-/// Writes the NAR of the store path `path` to `w`.
-pub async fn dump(path: &Path, w: &mut (impl AsyncWrite + Unpin)) -> anyhow::Result<()> {
-    let mut child = Command::new("nix")
-        .args(["nar", "dump-path"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut nar = child.stdout.take().context("nix stdout")?;
-    tokio::io::copy(&mut nar, w).await?;
-    w.flush().await?;
-    let status = child.wait().await?;
-    ensure!(status.success(), "nix nar dump-path: {status}");
-    Ok(())
 }
 
 /// Adds the NAR at `nar` to the store as a source, unpacking it at `dir`
@@ -197,15 +166,6 @@ pub async fn root(path: &Path, link: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn path_info_of_lix_and_cppnix() {
-        let lix = r#"[{"path":"/nix/store/a-source","narHash":"sha256-X"}]"#;
-        let cppnix = r#"{"/nix/store/a-source":{"narHash":"sha256-X"}}"#;
-        assert_eq!(nar_hash(lix).as_deref(), Some("sha256-X"));
-        assert_eq!(nar_hash(cppnix).as_deref(), Some("sha256-X"));
-        assert_eq!(nar_hash("[]"), None);
-    }
 
     #[test]
     fn names_and_prefixes() {

@@ -33,6 +33,18 @@ pub struct Config {
     pub interval: u64,
     /// Seconds before a failed release is applied again.
     pub retry: u64,
+    /// The binary cache of the peers' stores, if this host shares its store
+    /// with them.
+    pub cache: Option<Cache>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Cache {
+    /// Port on 127.0.0.1.
+    pub port: u16,
+    /// File with the public half of the key Nix signs this host's builds with.
+    pub public_key_file: PathBuf,
 }
 
 /// How a checked system is applied.

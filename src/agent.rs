@@ -14,7 +14,8 @@
 //! ```
 //!
 //! The agent is unprivileged: it only ever asks systemd to start the apply
-//! unit, which checks the release on its own.
+//! unit, which checks the release on its own. It also serves the nix-daemon
+//! the peers' stores as a `cache`, and its own store to them.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,15 +25,16 @@ use std::time::Duration;
 use anyhow::{anyhow, ensure};
 use futures::future::join_all;
 use tokio::process::Command;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
 use crate::config::Config;
+use crate::narinfo::{self, HashPart, NarInfo};
 use crate::net::Net;
 use crate::proto::{Answer, Reply, Request};
 use crate::release::{Release, Signed, Target, Verified};
 use crate::state::{self, Applying, Failure, Outcome, Phase, Saved, Status, Verdict};
 use crate::store::Store;
-use crate::{cmd, control, source};
+use crate::{cache, cmd, control, source};
 
 /// Delay between checks of a running apply unit.
 const POLL: Duration = Duration::from_secs(2);
@@ -40,6 +42,9 @@ const POLL: Duration = Duration::from_secs(2);
 /// Delay between syncs while no peer is reachable, so a host coming back
 /// online catches up within seconds.
 const OFFLINE_RETRY: Duration = Duration::from_secs(10);
+
+/// Peers' store queries running at once; more wait.
+const MAX_QUERIES: usize = 16;
 
 /// Where a request comes from.
 pub enum Origin {
@@ -56,6 +61,7 @@ pub struct Agent {
     wake: Notify,
     /// Whether the last sync reached no peer.
     offline: AtomicBool,
+    queries: Semaphore,
 }
 
 struct Inner {
@@ -78,9 +84,19 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         }),
         wake: Notify::new(),
         offline: AtomicBool::new(false),
+        queries: Semaphore::new(MAX_QUERIES),
     });
 
     let socket = agent.cfg.socket.clone();
+    if let Some(port) = agent.cfg.cache.as_ref().map(|c| c.port) {
+        let served = cache::serve(port, net.clone(), agent.cfg.host.clone());
+        // Releases still apply without the cache.
+        tokio::spawn(async move {
+            if let Err(e) = served.await {
+                tracing::error!("cache on port {port}: {e:#}");
+            }
+        });
+    }
     tokio::select! {
         res = control::serve(&socket, agent.clone()) => res,
         () = net.serve(agent.clone()) => Err(anyhow!("iroh endpoint closed")),
@@ -110,6 +126,9 @@ impl Agent {
                 self.offer(signed).await
             }
             (Request::Releases, Origin::Peer(_)) => return Ok(Reply::Releases(self.releases())),
+            (Request::NarInfo(hash), Origin::Peer(_)) => {
+                return self.nar_info(&hash).await.map(Reply::NarInfo).map_err(text);
+            }
             (request, _) => Err(anyhow!("{request:?} not accepted from here")),
         };
         if !is_status {
@@ -141,6 +160,33 @@ impl Agent {
         self.store
             .find_source(prefix)?
             .ok_or_else(|| anyhow!("no source {prefix}"))
+    }
+
+    /// This host's store path `hash`, to send to a peer.
+    pub async fn nar(&self, hash: &HashPart) -> anyhow::Result<PathBuf> {
+        let _permit = self.query().await?;
+        narinfo::find(hash)
+            .await
+            .ok_or_else(|| anyhow!("no store path {hash}"))
+    }
+
+    /// Info on this host's store path `hash`, if it has it signed or
+    /// content-addressed: another would win the lookup only for Nix to
+    /// refuse it.
+    async fn nar_info(&self, hash: &HashPart) -> anyhow::Result<Option<NarInfo>> {
+        let _permit = self.query().await?;
+        let Some(path) = narinfo::find(hash).await else {
+            return Ok(None);
+        };
+        let info = narinfo::query(&path).await?;
+        Ok((!info.signatures.is_empty() || info.ca.is_some()).then_some(info))
+    }
+
+    /// A slot for a peer's store query, if this host shares its store.
+    async fn query(&self) -> anyhow::Result<SemaphorePermit<'_>> {
+        let host = &self.cfg.host;
+        ensure!(self.cfg.cache.is_some(), "{host} does not share its store");
+        Ok(self.queries.acquire().await?)
     }
 
     /// Keeps a release from the CLI and sends it to its targets.

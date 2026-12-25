@@ -741,14 +741,20 @@ name = "fleetd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
+ "data-encoding",
  "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "iroh",
  "libc",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

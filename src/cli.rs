@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use clap::{Args, Parser, Subcommand};
 use futures::future::join_all;
 use tracing_subscriber::EnvFilter;
@@ -30,7 +30,8 @@ enum Command {
     /// Apply a release kept by the agent; run by `fleetd-apply@.service`.
     #[command(hide = true)]
     Apply { instance: String },
-    /// Print the endpoint id of this host's agent, to declare it as a peer.
+    /// Print the endpoint id of this host's agent, to declare it as a peer,
+    /// then the public key of its nix-daemon if it shares its store.
     Id,
     /// Show the state of hosts, every one by default.
     Status {
@@ -99,6 +100,12 @@ pub async fn run() -> anyhow::Result<()> {
             let reply = control::send(&cfg.socket, &cfg.host, Request::Status).await?;
             let status = status(reply)?.ok_or_else(|| anyhow!("no status"))?;
             println!("{}", status.endpoint);
+            if let Some(cache) = &cfg.cache {
+                let path = &cache.public_key_file;
+                let key = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                println!("{}", key.trim());
+            }
             return Ok(());
         }
         Command::Status { hosts } => {

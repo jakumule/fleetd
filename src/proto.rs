@@ -1,8 +1,8 @@
 //! Requests to an agent and their framing.
 //!
 //! The same frames run over the control socket and over iroh streams: a
-//! `u32` little-endian size, then the JSON message. A source follows its
-//! reply as a blob: its NAR, up to the end of the stream.
+//! `u32` little-endian size, then the JSON message. A source or a store path
+//! follows its reply as a blob: its NAR, up to the end of the stream.
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::narinfo::{HashPart, NarInfo};
 use crate::release::Signed;
 use crate::state::Status;
 
@@ -42,6 +43,10 @@ pub enum Request {
     Releases,
     /// From a peer: a source by short form, sent as a blob.
     Source(String),
+    /// From a peer: info on a store path of this host, with its signatures.
+    NarInfo(HashPart),
+    /// From a peer: a store path of this host, sent as a blob.
+    Nar(HashPart),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,6 +58,10 @@ pub enum Reply {
     Releases(Vec<Signed>),
     /// narHash of a source.
     Source(String),
+    /// Info on a store path, if this host has it in a form Nix accepts.
+    NarInfo(Option<NarInfo>),
+    /// The NAR of a store path follows.
+    Nar,
 }
 
 /// What an agent answers to every request.
