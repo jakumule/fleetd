@@ -13,8 +13,8 @@ self: {
     lib.concatMapStrings (key: "fleetd ${key}\n") cfg.allowedSigners
   );
 
-  settings =
-    (pkgs.formats.json {}).generate "fleetd.json" {
+  settings = (pkgs.formats.json {}).generate "fleetd.json" (
+    {
       host = config.networking.hostName;
       inherit (cfg) group peers signingKey mode connectivityCheck interval retry;
       inherit allowedSigners;
@@ -27,7 +27,8 @@ self: {
         inherit (cfg.cache) port;
         publicKeyFile = cacheKey.public;
       };
-    };
+    }
+  );
 
   # The nix-daemon signs the paths it builds with it.
   cacheKey = {
