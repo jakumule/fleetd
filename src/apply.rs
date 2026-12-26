@@ -1,13 +1,15 @@
 //! The root apply unit: `fleet apply <instance>` in
 //! `fleetd-apply@<instance>.service`, an instance being `<release id>-<attempt>`.
 //!
-//! It trusts nothing the agent wrote but the release's own signature:
+//! It trusts nothing the agent wrote but the release's own signature; the
+//! agent's state can only skip the activation:
 //!
 //! ```text
 //!  releases/<id>.json ──verify──> signed by an allowed signer, for this host
 //!                                 or group, not older than the last applied?
 //!  fixed store path of the hash ──> nix build path:…?narHash=<signed hash>
-//!                                   failed: rejected, unless offline
+//!  agent wants another release? ──yes──> superseded
+//!  build failed ──> rejected, unless offline
 //!  activate: test, ping, switch|boot, or roll back
 //!  outcome.json <── verdict, read by the agent
 //! ```
@@ -22,12 +24,12 @@ use anyhow::{anyhow, ensure};
 
 use crate::config::Config;
 use crate::release::{Release, Signed, Target};
-use crate::state::{Outcome, Verdict};
+use crate::state::{Outcome, Saved, Verdict};
 use crate::store::{Store, write_atomic};
 use crate::{nixos, source};
 
-/// Bound of a release file.
-const MAX_RELEASE: u64 = 1 << 20;
+/// Bound of a file the agent wrote: a release or its state.
+const MAX_FILE: u64 = 1 << 20;
 
 /// Applies the release of `instance` and records the outcome.
 pub async fn run(cfg: &Config, instance: &str) -> anyhow::Result<()> {
@@ -59,10 +61,7 @@ async fn apply(cfg: &Config, id: &str) -> Result<(), (Verdict, anyhow::Error)> {
     let failed = |e: anyhow::Error| (Verdict::Failed, e);
     let store = Store::at(&cfg.state_dir);
 
-    let mut bytes = Vec::new();
-    open_bounded(&store.release(id), MAX_RELEASE)
-        .and_then(|mut file| Ok(file.read_to_end(&mut bytes)?))
-        .map_err(rejected)?;
+    let bytes = read_bounded(&store.release(id), MAX_FILE).map_err(rejected)?;
     let signed: Signed = serde_json::from_slice(&bytes).map_err(|e| rejected(e.into()))?;
     let release = signed
         .verify(&cfg.allowed_signers)
@@ -93,7 +92,12 @@ async fn apply(cfg: &Config, id: &str) -> Result<(), (Verdict, anyhow::Error)> {
     // Computed, not read from the agent: Nix checks the content when building.
     let path = source::store_path(&release.source).await.map_err(failed)?;
     let flake = source::flake_ref(&path, &release.source);
-    let built = match nixos::build(&flake, &cfg.host, Some(&cfg.apply_dir.join("result"))).await {
+    let built = nixos::build(&flake, &cfg.host, Some(&cfg.apply_dir.join("result"))).await;
+    if superseded(cfg, &store.state(), id) {
+        let e = anyhow!("the host should run another release");
+        return Err((Verdict::Superseded, e));
+    }
+    let built = match built {
         Ok(built) => built,
         // A build failing offline proves nothing about the release.
         Err(e) if !nixos::reachable(&cfg.connectivity_check, 10).await => return Err(failed(e)),
@@ -103,6 +107,21 @@ async fn apply(cfg: &Config, id: &str) -> Result<(), (Verdict, anyhow::Error)> {
 
     applied.record(&release);
     applied.save(&cfg.apply_dir).map_err(failed)
+}
+
+/// Whether the agent's state at `path` wants this host to run a release
+/// other than `id`.
+fn superseded(cfg: &Config, path: &Path, id: &str) -> bool {
+    read_bounded(path, MAX_FILE)
+        .and_then(|bytes| Ok(serde_json::from_slice::<Saved>(&bytes)?))
+        .is_ok_and(|s| s.desired(&cfg.group).is_some_and(|v| v.release.id() != id))
+}
+
+/// Reads a regular file of at most `max` bytes, without following links.
+fn read_bounded(path: &Path, max: u64) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_bounded(path, max)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Opens a regular file of at most `max` bytes, without following links.

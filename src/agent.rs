@@ -520,6 +520,7 @@ impl Agent {
                     saved.previous = saved.running.replace(release.clone());
                     saved.failure = None;
                 }
+                Verdict::Superseded => {}
                 verdict => {
                     saved.failure = Some(Failure {
                         id,

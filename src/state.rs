@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::release::{Action, Release, Target, Verified};
 use crate::store::write_atomic;
 
-/// State surviving agent restarts.
+/// State surviving agent restarts. The apply unit reads it only to skip
+/// activating a superseded release.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
@@ -68,6 +69,9 @@ pub enum Verdict {
     /// Bad release, failed build, or connectivity lost after activation; not
     /// retried.
     Rejected,
+    /// Build ended, built or not, once the host wanted another release; not
+    /// activated, not a failure.
+    Superseded,
 }
 
 /// What the agent is doing now.

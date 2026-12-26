@@ -43,7 +43,9 @@ $ fleet id                     # endpoint id of this host's agent, then its nix-
   with `test`, keeps it only if `connectivityCheck` still answers, then applies
   `switch` or `boot`. A build failing while online, or connectivity lost after
   activation, holds the release until a newer one; other failures are retried
-  after `retry`.
+  after `retry`. A build that ends once the host should run another release
+  (a pin, an unpin, or a newer release pushed to it meanwhile) is not
+  activated; the next build reuses its outputs.
 - Agents talk over [iroh](https://www.iroh.computer/), found through n0's
   discovery and relays, and only accept the endpoint ids in `peers`. A peer can
   keep a host on an older signed release, but never make it run anything
