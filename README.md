@@ -41,7 +41,9 @@ $ fleet id                     # endpoint id of this host's agent, then its nix-
   root unit checks the signature, the target and that no newer release was
   applied, builds the source's store path with its signed narHash, activates
   with `test`, keeps it only if `connectivityCheck` still answers, then applies
-  `switch` or `boot`.
+  `switch` or `boot`. A build failing while online, or connectivity lost after
+  activation, holds the release until a newer one; other failures are retried
+  after `retry`.
 - Agents talk over [iroh](https://www.iroh.computer/), found through n0's
   discovery and relays, and only accept the endpoint ids in `peers`. A peer can
   keep a host on an older signed release, but never make it run anything

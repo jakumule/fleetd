@@ -63,9 +63,10 @@ pub struct Outcome {
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
     Deployed,
-    /// Build or activation failure; retried later.
+    /// Transient failure, the build's included when offline; retried later.
     Failed,
-    /// Bad release or broken connectivity; not retried.
+    /// Bad release, failed build, or connectivity lost after activation; not
+    /// retried.
     Rejected,
 }
 

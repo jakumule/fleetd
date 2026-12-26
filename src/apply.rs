@@ -7,6 +7,7 @@
 //!  releases/<id>.json ──verify──> signed by an allowed signer, for this host
 //!                                 or group, not older than the last applied?
 //!  fixed store path of the hash ──> nix build path:…?narHash=<signed hash>
+//!                                   failed: rejected, unless offline
 //!  activate: test, ping, switch|boot, or roll back
 //!  outcome.json <── verdict, read by the agent
 //! ```
@@ -92,8 +93,13 @@ async fn apply(cfg: &Config, id: &str) -> Result<(), (Verdict, anyhow::Error)> {
     // Computed, not read from the agent: Nix checks the content when building.
     let path = source::store_path(&release.source).await.map_err(failed)?;
     let flake = source::flake_ref(&path, &release.source);
-    let built = nixos::build(&flake, &cfg.host, Some(&cfg.apply_dir.join("result"))).await;
-    nixos::activate(cfg, &built.map_err(failed)?).await?;
+    let built = match nixos::build(&flake, &cfg.host, Some(&cfg.apply_dir.join("result"))).await {
+        Ok(built) => built,
+        // A build failing offline proves nothing about the release.
+        Err(e) if !nixos::reachable(&cfg.connectivity_check, 10).await => return Err(failed(e)),
+        Err(e) => return Err(rejected(e)),
+    };
+    nixos::activate(cfg, &built).await?;
 
     applied.record(&release);
     applied.save(&cfg.apply_dir).map_err(failed)

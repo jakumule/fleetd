@@ -95,7 +95,7 @@ in {
     retry = lib.mkOption {
       type = lib.types.ints.positive;
       default = 300;
-      description = "Seconds before a failed release is applied again.";
+      description = "Seconds before a failed release is applied again; a failed build is not retried while online.";
     };
     cache = {
       enable = lib.mkEnableOption ''
