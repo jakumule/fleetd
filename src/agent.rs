@@ -179,10 +179,14 @@ impl Agent {
             .ok_or_else(|| anyhow!("no store path {hash}"))
     }
 
-    /// Info on this host's store path `hash`, if it has it signed or
-    /// content-addressed: another would win the lookup only for Nix to
-    /// refuse it.
+    /// Info on this host's store path `hash`, if it shares its store and has
+    /// the path signed or content-addressed: another would win the lookup
+    /// only for Nix to refuse it.
     async fn nar_info(&self, hash: &HashPart) -> anyhow::Result<Option<NarInfo>> {
+        // A miss, not an error: the asking cache would fail the lookup for Nix to retry.
+        if self.cfg.cache.is_none() {
+            return Ok(None);
+        }
         let _permit = self.query().await?;
         let Some(path) = narinfo::find(hash).await else {
             return Ok(None);

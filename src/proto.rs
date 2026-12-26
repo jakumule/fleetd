@@ -61,7 +61,7 @@ pub enum Reply {
     Releases(Vec<Signed>),
     /// narHash of a source.
     Source(String),
-    /// Info on a store path, if this host has it in a form Nix accepts.
+    /// Info on a store path, if this host shares it in a form Nix accepts.
     NarInfo(Option<NarInfo>),
     /// The NAR of a source or store path follows.
     Nar,
