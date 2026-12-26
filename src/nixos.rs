@@ -1,4 +1,5 @@
-//! Building a host's system and activating it with a rollback.
+//! Reading a host's NixOS configuration, building its system and activating
+//! it with a rollback.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -81,17 +82,31 @@ fn on_path(program: &str) -> bool {
 
 /// Evaluates the system of `host` from the flake `flake`, without building it.
 pub async fn evaluate(flake: &str, host: &str) -> anyhow::Result<()> {
-    cmd::run(
-        Command::new("nix")
-            .args(["eval", "--raw", "--no-update-lock-file"])
-            .arg(format!("{}.drvPath", toplevel(flake, host))),
-    )
-    .await?;
+    eval(&format!("{}.drvPath", toplevel(flake, host))).await?;
     Ok(())
 }
 
+/// The group `host` follows in the flake `flake`.
+pub async fn group(flake: &str, host: &str) -> anyhow::Result<String> {
+    eval(&option(flake, host, "services.fleetd.group")).await
+}
+
+async fn eval(attr: &str) -> anyhow::Result<String> {
+    cmd::run(
+        Command::new("nix")
+            .args(["eval", "--raw", "--no-update-lock-file"])
+            .arg(attr),
+    )
+    .await
+}
+
 fn toplevel(flake: &str, host: &str) -> String {
-    format!("{flake}#nixosConfigurations.{host}.config.system.build.toplevel")
+    option(flake, host, "system.build.toplevel")
+}
+
+/// The flake attribute of `host`'s NixOS option `path`.
+fn option(flake: &str, host: &str, path: &str) -> String {
+    format!("{flake}#nixosConfigurations.{host}.config.{path}")
 }
 
 /// Activates `system`, keeping it only if `connectivity_check` still answers.

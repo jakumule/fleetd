@@ -207,8 +207,7 @@ async fn sign(cfg: &Config, payload: &impl Payload) -> anyhow::Result<Signed> {
 }
 
 /// Builds this host's system from `flake`, then evaluates the other hosts
-/// `target` reaches, unless skipped; hosts whose group is unknown are not
-/// evaluated.
+/// `target` reaches, unless skipped.
 async fn check(cfg: &Config, target: &Target, flake: &str, local: &Local) -> anyhow::Result<()> {
     if !local.skip_build {
         eprintln!("building {}", cfg.host);
@@ -217,23 +216,9 @@ async fn check(cfg: &Config, target: &Target, flake: &str, local: &Local) -> any
     if local.skip_eval {
         return Ok(());
     }
-    let targets: Vec<String> = match target {
+    let targets = match target {
         Target::Host(host) => vec![host.clone()],
-        Target::Group(group) => each(cfg, cfg.hosts(), &Request::Status)
-            .await
-            .into_iter()
-            .filter_map(|(host, status)| match status {
-                Ok(Some(s)) => (s.group == *group).then_some(host),
-                Ok(None) => {
-                    eprintln!("not evaluating {host}: offline");
-                    None
-                }
-                Err(e) => {
-                    eprintln!("not evaluating {host}: {e:#}");
-                    None
-                }
-            })
-            .collect(),
+        Target::Group(group) => members(cfg, flake, group).await,
     };
     let others: Vec<&str> = targets
         .iter()
@@ -249,6 +234,30 @@ async fn check(cfg: &Config, target: &Target, flake: &str, local: &Local) -> any
         eval.map_err(|e| e.context(format!("evaluating {host}")))?;
     }
     Ok(())
+}
+
+/// Hosts following `group`: as they tell, or as `flake` sets for the offline
+/// ones, which will catch up later; the others are reported and left out.
+async fn members(cfg: &Config, flake: &str, group: &str) -> Vec<String> {
+    let statuses = each(cfg, cfg.hosts(), &Request::Status).await;
+    join_all(statuses.into_iter().map(|(host, status)| async move {
+        let found = match status {
+            Ok(Some(s)) => Ok(s.group),
+            Ok(None) => nixos::group(flake, &host).await,
+            Err(e) => Err(e),
+        };
+        match found {
+            Ok(g) => (g == group).then_some(host),
+            Err(e) => {
+                eprintln!("not evaluating {host}: {e:#}");
+                None
+            }
+        }
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 impl Hosts {
